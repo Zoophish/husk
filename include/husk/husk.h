@@ -1,0 +1,218 @@
+#ifndef HUSK_H
+#define HUSK_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- Logging ---- */
+
+typedef enum {
+	HUSK_LOG_INFO,
+	HUSK_LOG_ERROR
+} husk_log_level;
+
+typedef void (*husk_log_fn)(husk_log_level level, const char* message);
+
+/* Default logs to stderr. Pass null to silence. */
+void husk_set_log_callback(husk_log_fn fn);
+
+/* ---- Handles ---- */
+
+typedef struct { uint64_t id; } husk_kernel;
+typedef struct { uint64_t id; } husk_buffer;
+
+/* An in-order lane of kernel dispatches. Zero id is the default queue. */
+typedef struct { uint64_t id; } husk_stream;
+
+/* A point in a stream's work that other streams can wait on. */
+typedef struct { uint64_t id; } husk_event;
+
+typedef struct husk_runtime husk_runtime;
+typedef struct husk_device husk_device;
+
+typedef enum {
+	HUSK_MEM_READ_ONLY,
+	HUSK_MEM_WRITE_ONLY,
+	HUSK_MEM_READ_WRITE
+} husk_mem_flag;
+
+/* ---- Devices ---- */
+
+typedef enum {
+	HUSK_DEVICE_GPU,
+	HUSK_DEVICE_CPU,
+	HUSK_DEVICE_OTHER
+} husk_device_type;
+
+typedef enum {
+	HUSK_API_OPENCL,
+	HUSK_API_METAL
+} husk_api;
+
+typedef struct husk_device_info {
+	char name[256];
+	husk_api api;             /* the API this device is reached through */
+	char vendor[64];
+	char version[64];         /* backend version string */
+	husk_device_type type;
+	size_t global_mem_bytes;
+	size_t max_alloc_bytes;   /* largest single buffer */
+	size_t max_work_group_size;
+	unsigned compute_units;
+	bool can_compile_source;
+	bool supports_il;         /* accepts SPIR-V via husk_load_program_il */
+	bool unified_memory;
+	/* Backend identity: index into the owning runtime's enumeration. */
+	int enum_index;
+} husk_device_info;
+
+/* Entry point. Enumerates the devices of every backend compiled in.
+   Devices do not reference their runtime after creation and may
+   outlive it. */
+husk_runtime* husk_create_runtime(void);
+void husk_destroy_runtime(husk_runtime* runtime);
+
+/* Compute devices visible to the backends. */
+int husk_device_count(const husk_runtime* runtime);
+husk_device_info husk_get_device_info(const husk_runtime* runtime, int index);
+
+/* Create a device context. Returns null on failure; destroy the
+   result with husk_destroy_device. */
+husk_device* husk_create_device(husk_runtime* runtime, const husk_device_info* info);
+
+/* First device of the preferred type, else the first available. */
+husk_device* husk_create_default_device(husk_runtime* runtime, husk_device_type preferred);
+
+void husk_destroy_device(husk_device* device);
+
+husk_device_info husk_device_info_of(const husk_device* device);
+
+/* ---- Programs ---- */
+
+/* Directory searched for <program>.cl sources and cached binaries;
+   a relative path resolves against the module's directory. */
+void husk_set_program_directory(husk_device* device, const char* path);
+
+/* Compile a self-contained source string; no include resolution.
+   Requires husk_device_info.can_compile_source. */
+bool husk_compile_program(husk_device* device, const char* name, const char* source);
+
+/* Build a program from a SPIR-V binary.
+   Requires husk_device_info.supports_il. */
+bool husk_load_program_il(husk_device* device, const char* name,
+                          const void* bytes, size_t size);
+
+/* Repeated calls with the same names return the same handle;
+   kernels live for the device's lifetime. */
+husk_kernel husk_get_kernel(husk_device* device, const char* program, const char* kernel);
+
+/* ---- Kernel arguments ---- */
+
+/* By-value arg. */
+bool husk_set_arg(husk_device* device, husk_kernel kernel,
+                  unsigned arg_index, const void* data, size_t size);
+
+/* Buffer arg: resolves the handle to a device pointer. */
+bool husk_set_buffer_arg(husk_device* device, husk_kernel kernel,
+                         unsigned arg_index, husk_buffer mem);
+
+/* ---- Dispatch ---- */
+
+/* global_work_offset may be null. A zero stream id dispatches on the
+   default queue. */
+bool husk_run_kernel(husk_device* device, husk_kernel kernel, unsigned work_dim,
+                     const size_t* global_work_size,
+                     const size_t* local_work_size,
+                     const size_t* global_work_offset,
+                     husk_stream stream);
+
+/* ---- Streams ----
+
+   Dispatches on one stream run in order. Across streams, and between
+   streams and the transfer queue, only events and host waits order
+   work. Blocking reads order against the default queue; a buffer
+   written on another stream needs an event or a finish before it is
+   read. */
+
+husk_stream husk_create_stream(husk_device* device);
+void husk_release_stream(husk_device* device, husk_stream stream);
+
+/* Mark the completion point of the stream's work enqueued so far. */
+husk_event husk_record_event(husk_device* device, husk_stream stream);
+
+/* Hold the stream's later work until the event completes. Does not
+   block the host. */
+bool husk_wait_event(husk_device* device, husk_stream stream, husk_event event);
+
+/* Non-blocking host query: has the event completed? */
+bool husk_event_complete(husk_device* device, husk_event event);
+
+void husk_release_event(husk_device* device, husk_event event);
+
+/* Block until the stream's queued work has completed. */
+void husk_finish_stream(husk_device* device, husk_stream stream);
+
+/* ---- Buffers ---- */
+
+/* Writes and copies run on a transfer queue: ordered among
+   themselves, independent of kernel dispatch. A blocking call has
+   completed, and its data is visible to later dispatches, when it
+   returns. */
+
+husk_buffer husk_create_buffer(husk_device* device, size_t size, husk_mem_flag flags);
+
+/* Create and synchronously fill a buffer. */
+husk_buffer husk_write_buffer(husk_device* device, const void* data,
+                              size_t size, husk_mem_flag flags);
+
+/* Blocking read. */
+void husk_read_buffer(husk_device* device, husk_buffer mem, void* data, size_t size);
+
+/* Blocking write into an existing buffer at a byte offset. */
+bool husk_update_buffer(husk_device* device, husk_buffer mem,
+                        const void* data, size_t size, size_t offset);
+
+/* Non-blocking write. The source memory must remain valid until the
+   queue completes (husk_finish). */
+bool husk_update_buffer_async(husk_device* device, husk_buffer mem,
+                              const void* data, size_t size, size_t offset);
+
+/* Asynchronous device-side copy, ordered against writes and other
+   copies. husk_finish first when the source was produced by a
+   kernel, and before reading the destination. */
+bool husk_copy_buffer(husk_device* device, husk_buffer src, husk_buffer dst,
+                      size_t size, size_t src_offset, size_t dst_offset);
+
+/* Asynchronous device-side zero fill, ordered like a copy. */
+bool husk_zero_buffer(husk_device* device, husk_buffer mem, size_t size, size_t offset);
+
+/* Releasing invalidates the handle: later use fails with an error
+   rather than reaching whatever reused the memory. */
+void husk_release_buffer(husk_device* device, husk_buffer mem);
+
+/* Total device memory allocated through this device, in bytes. */
+size_t husk_total_allocated(const husk_device* device);
+
+/* ---- Queue ---- */
+
+/* Submit queued device work without waiting for it. */
+void husk_flush(husk_device* device);
+
+/* Block until all queued device work has completed. */
+void husk_finish(husk_device* device);
+
+/* Block until queued transfers (writes, copies, fills) have
+   completed, without waiting on kernel dispatches. Pairs with
+   husk_update_buffer_async to batch many writes behind one wait. */
+void husk_finish_transfers(husk_device* device);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* HUSK_H */

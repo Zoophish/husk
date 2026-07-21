@@ -1,0 +1,78 @@
+#pragma once
+#include "husk/husk.hpp"
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+namespace husk {
+
+/* the log callback lives in husk_api.cpp */
+void log_info(const char* fmt, ...);
+void log_error(const char* fmt, ...);
+
+std::string read_file_string(const std::string& path);
+
+/* Directory of the module husk's code is linked into (the host
+   executable or shared library). Relative program directories resolve
+   against it. */
+std::string module_directory();
+
+class BackendDevice {
+public:
+	virtual ~BackendDevice() {}
+
+	virtual const DeviceInfo& info() const = 0;
+
+	virtual void set_program_directory(const char* path) = 0;
+	virtual bool compile_program(const char* name, const char* source) = 0;
+	virtual bool load_program_il(const char* name, const void* bytes, size_t size) = 0;
+	virtual bool has_program(const char* name) = 0;
+	virtual bool ensure_program(const ProgramDesc& program) = 0;
+	virtual bool load_program_from_directory(const char* name) = 0;
+
+	virtual Kernel get_kernel(const char* program, const char* kernel) = 0;
+	virtual bool set_kernel_arg(Kernel kernel, unsigned arg_index, const void* data, size_t size) = 0;
+	virtual bool set_mem_arg(Kernel kernel, unsigned& arg_index, Buffer mem) = 0;
+	virtual bool run_kernel(Kernel kernel, unsigned work_dim,
+	                        const size_t* global_work_size,
+	                        const size_t* local_work_size,
+	                        const size_t* global_work_offset,
+	                        Stream stream) = 0;
+
+	virtual Stream create_stream() = 0;
+	virtual void release_stream(Stream stream) = 0;
+	virtual Event record_event(Stream stream) = 0;
+	virtual bool wait_event(Stream stream, Event event) = 0;
+	virtual bool event_complete(Event event) = 0;
+	virtual void release_event(Event event) = 0;
+	virtual void finish_stream(Stream stream) = 0;
+
+	virtual Buffer create_buffer(size_t size, MemFlag flags) = 0;
+	virtual Buffer write_buffer(const void* data, size_t size, MemFlag flags) = 0;
+	virtual void read_buffer(Buffer mem, void* data, size_t size) = 0;
+	virtual bool update_buffer(Buffer mem, const void* data, size_t size, size_t offset) = 0;
+	virtual bool update_buffer_async(Buffer mem, const void* data, size_t size, size_t offset) = 0;
+	virtual bool copy_buffer(Buffer src, Buffer dst, size_t size,
+	                         size_t src_offset, size_t dst_offset) = 0;
+	virtual bool zero_buffer(Buffer mem, size_t size, size_t offset) = 0;
+	virtual void release_buffer(Buffer mem) = 0;
+	virtual size_t total_allocated() const = 0;
+
+	virtual void flush() = 0;
+	virtual void finish() = 0;
+	virtual void finish_transfers() = 0;
+};
+
+/* Per backend: enumerate appends devices with backend-local
+   enum_index values; create takes that local index. */
+#ifdef HUSK_HAVE_OPENCL
+void opencl_enumerate(std::vector<DeviceInfo>& infos);
+BackendDevice* opencl_create_device(int index);
+#endif
+#ifdef HUSK_HAVE_METAL
+void metal_enumerate(std::vector<DeviceInfo>& infos);
+BackendDevice* metal_create_device(int index);
+#endif
+
+} /* namespace husk */

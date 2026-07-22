@@ -74,12 +74,14 @@ function(husk_add_programs)
 	endif()
 endfunction()
 
-# husk_stage_programs(<dir> TARGET <name> [HEADERS <file>...])
+# husk_stage_programs(<dir> TARGET <name> [HEADERS <file>...]
+#                     [OUTPUTS <var>])
 #     Copies every .cl of the declared programs' include directories,
 #     plus the listed headers, into <dir> for directory loading.
-#     Building <name> refreshes the copies of anything edited.
+#     Building <name> refreshes the copies of anything edited;
+#     OUTPUTS receives the staged paths.
 function(husk_stage_programs dir)
-	cmake_parse_arguments(ARG "" "TARGET" "HEADERS" ${ARGN})
+	cmake_parse_arguments(ARG "" "TARGET;OUTPUTS" "HEADERS" ${ARGN})
 	if(NOT ARG_TARGET)
 		message(FATAL_ERROR "husk_stage_programs: TARGET is required")
 	endif()
@@ -125,6 +127,9 @@ function(husk_stage_programs dir)
 		list(APPEND outputs "${out}")
 	endforeach()
 	add_custom_target(${ARG_TARGET} ALL DEPENDS ${outputs})
+	if(ARG_OUTPUTS)
+		set(${ARG_OUTPUTS} ${outputs} PARENT_SCOPE)
+	endif()
 endfunction()
 
 function(husk_embed_programs target)

@@ -1,70 +1,54 @@
 # husk
 
-A small build and runtime framework for heterogeneous compute kernels.
+A cross-platform build and runtime framework for compute kernels.
 
 ## Features
 
 - OpenCL 1.2, Metal, and Vulkan (WIP) backends
 - Runtime backend switching
-- Embedded kernels in bin
+- C style kernel dialect
+- Program pre-compilation and hot reload
+- Profiling
 - C++17 and C99 API
 
 ## Requirements
 
-C++17 and CMake.
+A C++17 compiler and CMake. Husk fetches and builds the required
+toolchains and runtimes.
 
-An OpenCL runtime is required for the OpenCL backend. Compiling programs to SPIR-V additionally requires clang and the SPIRV-LLVM-Translator (`llvm-spirv`). Precompiling Metal programs to metallibs requires the Metal offline toolchain.
+## Setup
 
-Backends are enabled at configure time with `HUSK_BACKEND_OPENCL`
-(default ON) and `HUSK_BACKEND_METAL` (macOS, default OFF); a build may
-enable both and select a device at runtime.
-
-## Usage
-
-### CMake Setup
 ```cmake
-# fetch the repository
-include(FetchContent)
-FetchContent_Declare(
-  husk
-  GIT_REPOSITORY https://github.com/Zoophish/husk
-  GIT_TAG master
-)
-FetchContent_MakeAvailable(husk)
-target_link_libraries(my_project PRIVATE husk)
-
+# select backends
 set(HUSK_BACKEND_OPENCL ON)
 set(HUSK_BACKEND_METAL ON)
+# hot reload kernel sources from this directory
+set(HUSK_PROGRAM_DIRECTORY "kernels")
+# build kernels with profiling counters
+set(HUSK_PROFILE OFF)
+
+include(FetchContent)
+FetchContent_Declare(husk
+  GIT_REPOSITORY https://github.com/Zoophish/husk
+  GIT_TAG master)
+FetchContent_MakeAvailable(husk)          # or add_subdirectory(external/husk)
+target_link_libraries(my_app PRIVATE husk)
 
 # glob the kernel sources
 file(GLOB KERNEL_SOURCES CONFIGURE_DEPENDS kernels/*.cl)
 husk_add_programs(SOURCES ${KERNEL_SOURCES} INCLUDE_DIRS kernels)
-husk_embed_programs(my_project)
+husk_embed_programs(my_app)
 ```
 
-or add husk to a project as a subdirectory (submodule) and link the
-target:
+## Usage
 
-```cmake
-add_subdirectory(external/husk)
-target_link_libraries(my_app PRIVATE husk)
-```
-
-### Example
 ```cpp
+#include "husk_programs.h"  /* programs embedded at build time */
+
 husk::Runtime runtime;
+husk::Device* device = runtime.create_default_device();
 
-for (int i = 0; i < runtime.device_count(); ++i) {
-	const husk::DeviceInfo& info = runtime.device(i);
-	printf("%s (%s, %u compute units, %zu MB)\n",
-		info.name, info.vendor, info.compute_units,
-		info.global_mem_bytes >> 20);
-}
-
-husk::Device* device = runtime.create_default_device();  /* caller owns */
-
-device->set_program_directory("path/to/kernels");
-husk::Kernel k = device->get_kernel("my_program", "my_kernel");
+husk::Kernel k = device->get_kernel(husk_programs::scale, "scale");
 
 husk::Buffer in  = device->write_buffer(data, bytes, husk::MemFlag::READ_ONLY);
 husk::Buffer out = device->create_buffer(bytes, husk::MemFlag::READ_WRITE);
@@ -76,15 +60,15 @@ device->read_buffer(out, results, bytes);
 delete device;
 ```
 
-### C99 Example
+In C:
 
 ```c
 husk_runtime* runtime = husk_create_runtime();
 husk_device* device = husk_create_default_device(runtime, HUSK_DEVICE_GPU);
 husk_destroy_runtime(runtime);
 
-husk_set_program_directory(device, "path/to/kernels");
-husk_kernel k = husk_get_kernel(device, "my_program", "my_kernel");
+husk_set_program_directory(device, "kernels");
+husk_kernel k = husk_get_kernel(device, "scale", "scale");
 
 husk_buffer in  = husk_write_buffer(device, data, bytes, HUSK_MEM_READ_ONLY);
 husk_buffer out = husk_create_buffer(device, bytes, HUSK_MEM_READ_WRITE);
@@ -101,12 +85,12 @@ husk_destroy_device(device);
 
 ### Streams
 
-Dispatches run in order on a stream; the null stream is the default
-queue. Across streams only events order work:
+Dispatches run in order on a stream. Without a stream argument they
+run on the default stream. Across streams, events order work:
 
 ```cpp
 husk::Stream stream = device->create_stream();
-device->run_kernel(a, 1, &n, nullptr);                    /* null stream */
+device->run_kernel(a, 1, &n, nullptr);                    /* default stream */
 husk::Event e = device->record_event();
 device->wait_event(stream, e);                            /* device-side */
 device->run_kernel(b, 1, &n, nullptr, nullptr, stream);   /* runs after a */
@@ -119,9 +103,9 @@ device->release_stream(stream);
 
 ## Kernels
 
-Kernel sources are written in a shared OpenCL C dialect with a thin translation to each active backend at build time.
+Kernels are written in a dialect similar to OpenCL C that keeps the
+sources portable:
 
-**Example**   
 ```c
 /* kernels/scale.cl */
 __kernel void scale(__global float* data, const float factor)
@@ -129,8 +113,6 @@ __kernel void scale(__global float* data, const float factor)
 	data[get_global_id(0)] *= factor;
 }
 
-/* Address-space qualifiers are required. Local memory is declared
-   in the kernel body with a fixed size. */
 __kernel void block_sum(__global const float* in, __global float* out)
 {
 	__local float tile[64];  /* run with a local size of 64 */
@@ -147,110 +129,74 @@ __kernel void block_sum(__global const float* in, __global float* out)
 }
 ```
 
-**Overview**   
+Conventions:
+
+- every pointer carries an explicit address-space qualifier
+- vector literals use the constructor form
+- device pointers are always valid, so lookups that can miss return
+  an offset with a sentinel value
+
+<details>
+<summary>Primitives</summary>
+
 | | |
 |---|---|
-| Address spaces | `__global` `__constant` `__local` `__private` (always explicit) |
+| Address spaces | `__global` `__constant` `__local` `__private` |
 | Work-item queries | `get_global_id` `get_local_id` `get_group_id` `get_local_size` |
 | Synchronisation | `barrier(CLK_LOCAL_MEM_FENCE)` `barrier(CLK_GLOBAL_MEM_FENCE)` |
-| Atomics | `atomic_inc` `atomic_add` `atomic_or` |
-| Vector types | `floatN` `intN` `uintN` `halfN` ... with constructor-style `floatN(...)` literals |
+| Atomics (32-bit) | `atomic_inc` `atomic_add` `atomic_or` |
+| Vector constructors | `float2` `float3` `float4` `int4` |
+| Half storage | `vload_half` `vstore_half` |
 | Local memory | fixed-size `__local` arrays in the kernel body |
-| Device pointers | never null; not-found lookups return offsets with a sentinel |
+
+</details>
 
 ## Programs
 
-A program is one compilation unit: a top-level `.cl` source (plus
-whatever it includes) that yields one or more kernels. A `Device`
-accepts programs four ways.
-
-### Embedded
-
-```cmake
-husk_add_program(scale SOURCE kernels/scale.cl INCLUDE_DIRS kernels)
-husk_embed_programs(my_app)
-```
+A `Device` accepts programs four ways:
 
 ```cpp
-#include "husk_programs.h"
-
-husk::Kernel k = device->get_kernel(husk_programs::scale, "scale");
+device->get_kernel(husk_programs::scale, "scale");      /* embedded */
+device->set_program_directory("kernels");               /* directory */
+device->compile_program("scale", source_string);        /* runtime source */
+device->load_program_il("scale", il_bytes, size);       /* intermediate language */
 ```
 
-Declared sources are built into the target with their includes
-resolved, and the generated `husk_programs.h` provides one descriptor
-per program. The resulting binary needs no kernel files at runtime.
-Programs build on first use;
-`load_programs(husk_programs::table)` builds everything up front and
-applies the program directory configured with `HUSK_PROGRAM_DIRECTORY`
-(see Directory below). `HUSK_EMBED_PROGRAMS=OFF` skips embedding the
-sources for builds that only load from a directory.
+Programs build on first use, or all up front with `load_programs()`.
+Directory sources take precedence over embedded programs of the same
+name and recompile when edited.
 
-A list of sources can be declared at once — every `.cl` defining a
-`__kernel` entry point becomes a program named by its file stem, and
-include-only `.cl` libraries are skipped:
+## Profiling
 
-```cmake
-file(GLOB KERNEL_SOURCES CONFIGURE_DEPENDS kernels/*.cl)
-husk_add_programs(SOURCES ${KERNEL_SOURCES} INCLUDE_DIRS kernels)
-husk_embed_programs(my_app)
-```
+Husk supports dispatch timing and kernel work counters.
 
-### Directory
+Dispatch timing:
 
 ```cpp
-device->set_program_directory("kernels");  /* relative to the module's directory */
+device->set_dispatch_profiling(true);
 
-husk::Kernel k = device->get_kernel("scale", "scale");
+/* ... dispatch as normal ... */
+
+husk::DispatchRecord records[256];
+int n = device->drain_dispatch_records(records, 256);
 ```
 
-Loads `kernels/scale.cl` on first request, compiling with the
-directory on the include path. Setting `HUSK_PROGRAM_DIRECTORY` in
-CMake selects this behaviour without any host code:
-`load_programs(husk_programs::table)` applies the configured
-directory, so a development build reads installed sources and a build
-configured with it empty uses the embedded programs. A compiled device binary is cached
-beside the source and reused while newer than every `.cl` and `.h` in
-the directory. When a program directory is set, its sources take
-precedence over embedded programs of the same name, so kernel sources
-can be edited during development without rebuilding the binary.
+Work counters are compiled in with `HUSK_PROFILE=ON`. Kernel code
+adds counts into numbered zones with `HUSK_PROF_ADD`:
 
-### Runtime source
-
-```cpp
-const char* source =
-	"__kernel void scale(__global float* data, const float factor)"
-	"{ data[get_global_id(0)] *= factor; }";
-
-device->compile_program("scale", source);
-husk::Kernel k = device->get_kernel("scale", "scale");
+```c
+__kernel void solve(__global float* data, const uint n)
+{
+	uint iters = 0;
+	/* ... work loop ... */
+	HUSK_PROF_ADD(ZONE_ITERS, iters);
+}
 ```
 
-The string must be self-contained; there is no include resolution.
-Requires `DeviceInfo::can_compile_source`.
+The host reads the zone totals back with `drain_profile_counters()`.
 
-### Intermediate language
+Environment variables:
 
-```cpp
-device->load_program_il("scale", spirv_bytes, spirv_size);
-husk::Kernel k = device->get_kernel("scale", "scale");
-```
-
-Builds from a SPIR-V binary (or metallib on Metal). Requires
-`DeviceInfo::supports_il`.
-
----
-
-`tools/clcheck.c` is a standalone tool that compiles one `.cl` file
-offline and prints the build log on failure.
-
-## Planned
-
-- Packaging modes for embedded programs (minified source, SPIR-V,
-  metallib where a toolchain exists); at load the runtime selects a
-  representation the device accepts. `ProgramDesc` already carries the
-  IL fields.
-- Vulkan backend (SPIR-V via clspv; toolchain bootstrap in
-  `cmake/husk_toolchains.cmake`).
-- Mapped and non-blocking buffer transfers.
-- Multiple devices, with explicit inter-device transfers.
+- `HUSK_GPU_LOG=1` logs every dispatch as it completes
+- `HUSK_PROF_DUMP=<path>` writes everything drained to a text file
+  with a per-kernel summary at the end. The file is replaced each run

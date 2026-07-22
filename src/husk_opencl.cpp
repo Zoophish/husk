@@ -1,11 +1,17 @@
 /* OpenCL 1.2 backend. */
 
 #include "backend.h"
+#ifdef HUSK_PROFILE
+#include "../tools/kernel_dialect.h"
+#endif
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
+#include <unordered_set>
 #include <fstream>
 #include <string>
 #include <unordered_map>
@@ -218,6 +224,40 @@ struct EventRecord {
 	uint32_t generation;
 };
 
+/* A profiled dispatch whose event has not been drained yet. */
+struct PendingDispatch {
+	cl_event event;
+	const char* kernel;
+	uint64_t stream;
+	uint64_t sequence;
+	size_t work_offset;
+	size_t work_size;
+};
+
+static bool gpu_log_enabled()
+{
+	static const bool enabled = getenv("HUSK_GPU_LOG") != nullptr;
+	return enabled;
+}
+
+/* HUSK_GPU_LOG completion callback; owns its event reference. */
+struct DispatchLogCtx {
+	std::string name;
+};
+
+static void CL_CALLBACK log_dispatch_complete(cl_event event, cl_int, void* user)
+{
+	DispatchLogCtx* ctx = (DispatchLogCtx*)user;
+	cl_ulong queued = 0, start = 0, end = 0;
+	clGetEventProfilingInfo(event, CL_PROFILING_COMMAND_QUEUED, sizeof(queued), &queued, nullptr);
+	clGetEventProfilingInfo(event, CL_PROFILING_COMMAND_START, sizeof(start), &start, nullptr);
+	clGetEventProfilingInfo(event, CL_PROFILING_COMMAND_END, sizeof(end), &end, nullptr);
+	log_info("%s: %.1f ms gpu, %.1f ms queued", ctx->name.c_str(),
+		(double)(end - start) / 1e6, (double)(start - queued) / 1e6);
+	clReleaseEvent(event);
+	delete ctx;
+}
+
 /* clCreateProgramWithIL is not in OpenCL 1.2 core; reach it through the
    cl_khr_il_program extension entry point. */
 typedef cl_program (CL_API_CALL* clCreateProgramWithILKHR_fn)(
@@ -237,9 +277,24 @@ public:
 	std::unordered_map<std::string, cl_program> m_programs;
 
 	/* Kernel handles are stable per program::kernel name and live for
-	   the device's lifetime; repeated get_kernel returns the same one. */
+	   the device's lifetime; repeated get_kernel returns the same one.
+	   Names deque: dispatch records point into it. */
 	std::vector<cl_kernel> m_kernels;                     /* id = index + 1 */
+	std::deque<std::string> m_kernel_names;
 	std::unordered_map<std::string, uint64_t> m_kernel_ids;
+
+	/* Dispatch profiling. Queues only time work when created with the
+	   profiling property, so enabling recreates them. */
+	bool m_profiling = false;
+	bool m_prof_queues = false;
+	uint64_t m_prof_sequence = 0;
+	cl_ulong m_prof_base = 0;
+	std::deque<PendingDispatch> m_pending;
+	bool m_prof_drop_logged = false;
+	static constexpr size_t PROF_PENDING_CAP = 16384;
+
+	cl_mem m_zone_counters = nullptr;
+	std::unordered_set<std::string> m_uninjected_programs;  /* IL bypasses injection */
 
 	/* Buffer handles are generational: low 32 bits slot index + 1, high
 	   32 bits the slot's generation at allocation. Releasing bumps the
@@ -255,26 +310,50 @@ public:
 	std::vector<EventRecord> m_events;
 	std::vector<uint32_t> m_free_event_slots;
 
+	cl_command_queue make_queue(const char* operation)
+	{
+		cl_int err;
+		cl_command_queue queue = clCreateCommandQueue(m_context, m_device,
+			m_prof_queues ? CL_QUEUE_PROFILING_ENABLE : 0, &err);
+		check_error(err, operation);
+		return err == CL_SUCCESS ? queue : nullptr;
+	}
+
 	bool initialize(cl_device_id device)
 	{
 		m_device = device;
+		m_prof_queues = gpu_log_enabled();
 
 		cl_int err;
 		m_context = clCreateContext(nullptr, 1, &m_device, nullptr, nullptr, &err);
 		check_error(err, "creating context");
 		if (err != CL_SUCCESS) return false;
 
-		m_queue = clCreateCommandQueue(m_context, m_device, 0, &err);
-		check_error(err, "creating command queue");
-		if (err != CL_SUCCESS) return false;
+		m_queue = make_queue("creating command queue");
+		if (!m_queue) return false;
+		m_transfer_queue = make_queue("creating transfer queue");
+		if (!m_transfer_queue) return false;
 
-		m_transfer_queue = clCreateCommandQueue(m_context, m_device, 0, &err);
-		check_error(err, "creating transfer queue");
-		return err == CL_SUCCESS;
+#ifdef HUSK_PROFILE
+		const unsigned zeros[PROF_ZONE_COUNT] = {};
+		m_zone_counters = clCreateBuffer(m_context, CL_MEM_READ_WRITE,
+			sizeof(zeros), nullptr, &err);
+		check_error(err, "creating zone counters");
+		if (err != CL_SUCCESS) return false;
+		err = clEnqueueWriteBuffer(m_queue, m_zone_counters, CL_TRUE,
+			0, sizeof(zeros), zeros, 0, nullptr, nullptr);
+		check_error(err, "zeroing zone counters");
+		if (err != CL_SUCCESS) return false;
+#endif
+		return true;
 	}
 
 	void cleanup()
 	{
+		for (PendingDispatch& pending : m_pending)
+			clReleaseEvent(pending.event);
+		m_pending.clear();
+
 		for (EventRecord& event : m_events) {
 			if (event.event) clReleaseEvent(event.event);
 		}
@@ -303,6 +382,8 @@ public:
 			clReleaseProgram(program.second);
 		m_programs.clear();
 
+		if (m_zone_counters) clReleaseMemObject(m_zone_counters);
+		m_zone_counters = nullptr;
 		if (m_transfer_queue) clReleaseCommandQueue(m_transfer_queue);
 		if (m_queue) clReleaseCommandQueue(m_queue);
 		if (m_context) clReleaseContext(m_context);
@@ -323,14 +404,27 @@ public:
 		"#define float3(...) ((float3)(__VA_ARGS__))\n"
 		"#define float4(...) ((float4)(__VA_ARGS__))\n"
 		"#define int4(...) ((int4)(__VA_ARGS__))\n"
+		"#ifndef HUSK_PROF\n"
+		"#define HUSK_PROF 0\n"
+		"#define HUSK_PROF_ADD(zone, count)\n"
+		"#endif\n"
 		"#line 1\n";
 
-	cl_program build_source(const std::string& source, const std::string& include_dir)
+	cl_program build_source(const std::string& raw_source, const std::string& include_dir)
 	{
-		cl_int err;
+#ifdef HUSK_PROFILE
+		const std::string source = dialect_inject_prof(raw_source);
+		const char* srcs[3] = { PROF_PRELUDE, CL_PRELUDE, source.c_str() };
+		size_t lens[3] = { strlen(PROF_PRELUDE), strlen(CL_PRELUDE), source.size() };
+		const cl_uint src_count = 3;
+#else
+		const std::string& source = raw_source;
 		const char* srcs[2] = { CL_PRELUDE, source.c_str() };
 		size_t lens[2] = { strlen(CL_PRELUDE), source.size() };
-		cl_program program = clCreateProgramWithSource(m_context, 2, srcs, lens, &err);
+		const cl_uint src_count = 2;
+#endif
+		cl_int err;
+		cl_program program = clCreateProgramWithSource(m_context, src_count, srcs, lens, &err);
 		if (err != CL_SUCCESS) {
 			check_error(err, "creating program from source");
 			return nullptr;
@@ -462,7 +556,12 @@ public:
 			return false;
 		}
 
+		/* profile and release builds must not share cached binaries */
+#ifdef HUSK_PROFILE
+		const std::string bin_path = m_program_dir + "/" + name + ".prof.bin";
+#else
 		const std::string bin_path = m_program_dir + "/" + name + ".bin";
+#endif
 		const std::string src_path = m_program_dir + "/" + name + ".cl";
 
 		if (binary_cache_is_current(bin_path)) {
@@ -548,8 +647,11 @@ public:
 			return true;
 
 		cl_program program = nullptr;
-		if (desc.il && desc.il_size && device_info.supports_il)
+		if (desc.il && desc.il_size && device_info.supports_il) {
 			program = build_il(desc.il, desc.il_size);
+			if (program)
+				m_uninjected_programs.insert(desc.name);
+		}
 		if (!program && desc.opencl)
 			program = build_source(desc.opencl, "");
 		if (!program) {
@@ -604,8 +706,21 @@ public:
 		}
 
 		m_kernels.push_back(kernel);
+		m_kernel_names.push_back(full_name);
 		const uint64_t id = (uint64_t)m_kernels.size();
 		m_kernel_ids[full_name] = id;
+
+#ifdef HUSK_PROFILE
+		/* injected arg is last; bindings persist on the kernel object */
+		if (m_uninjected_programs.find(program_name) == m_uninjected_programs.end()) {
+			cl_uint num_args = 0;
+			clGetKernelInfo(kernel, CL_KERNEL_NUM_ARGS,
+				sizeof(num_args), &num_args, nullptr);
+			if (num_args > 0)
+				check_error(clSetKernelArg(kernel, num_args - 1,
+					sizeof(cl_mem), &m_zone_counters), "binding zone counters");
+		}
+#endif
 		return { id };
 	}
 
@@ -718,6 +833,7 @@ public:
 	{
 		cl_program program = build_il(bytes, size);
 		if (!program) return false;
+		m_uninjected_programs.insert(name);
 		install_program(name, program);
 		return true;
 	}
@@ -774,24 +890,143 @@ public:
 		if (!clk) return false;
 		cl_command_queue queue = resolve_stream(stream, "run_kernel");
 		if (!queue) return false;
+		cl_event event = nullptr;
+		const bool want_event = m_profiling || gpu_log_enabled();
 		cl_int err = clEnqueueNDRangeKernel(
 			queue, clk, work_dim, global_work_offset,
-			global_work_size, local_work_size, 0, nullptr, nullptr);
+			global_work_size, local_work_size, 0, nullptr,
+			want_event ? &event : nullptr);
 		if (err != CL_SUCCESS) {
 			check_error(err, "run_kernel");
 			return false;
 		}
+		if (event)
+			note_dispatch(event, kernel, stream,
+				work_dim, global_work_size, global_work_offset);
 		return true;
+	}
+
+	void note_dispatch(cl_event event, Kernel kernel, Stream stream,
+	                   unsigned work_dim,
+	                   const size_t* global_work_size,
+	                   const size_t* global_work_offset)
+	{
+		const char* name = m_kernel_names[kernel.id - 1].c_str();
+		if (gpu_log_enabled()) {
+			clRetainEvent(event);
+			clSetEventCallback(event, CL_COMPLETE,
+				log_dispatch_complete, new DispatchLogCtx{ name });
+		}
+		if (!m_profiling) {
+			clReleaseEvent(event);
+			return;
+		}
+		if (m_pending.size() >= PROF_PENDING_CAP) {
+			if (!m_prof_drop_logged) {
+				HUSK_ERROR("dispatch profiling: pending cap reached, "
+					"dropping oldest records (drain more often)");
+				m_prof_drop_logged = true;
+			}
+			clReleaseEvent(m_pending.front().event);
+			m_pending.pop_front();
+		}
+		size_t work_size = 1;
+		for (unsigned d = 0; d < work_dim; ++d)
+			work_size *= global_work_size[d];
+		m_pending.push_back(PendingDispatch{
+			event, name, stream.id, m_prof_sequence++,
+			global_work_offset ? global_work_offset[0] : 0, work_size });
+	}
+
+	bool set_dispatch_profiling(bool enabled) override
+	{
+		if (enabled && !m_prof_queues) {
+			/* The profiling property is fixed at queue creation:
+			   drain everything and swap the queues in place — stream
+			   handles stay valid. */
+			finish();
+			m_prof_queues = true;
+			clReleaseCommandQueue(m_queue);
+			m_queue = make_queue("set_dispatch_profiling");
+			for (StreamRecord& stream : m_streams) {
+				if (!stream.queue) continue;
+				clReleaseCommandQueue(stream.queue);
+				stream.queue = make_queue("set_dispatch_profiling");
+			}
+		}
+		m_profiling = enabled;
+		return true;
+	}
+
+	int drain_dispatch_records(DispatchRecord* out, int capacity) override
+	{
+		int count = 0;
+		for (size_t i = 0; i < m_pending.size() && count < capacity; ) {
+			PendingDispatch& pending = m_pending[i];
+			cl_int status = CL_COMPLETE;
+			clGetEventInfo(pending.event, CL_EVENT_COMMAND_EXECUTION_STATUS,
+				sizeof(status), &status, nullptr);
+			if (status > CL_COMPLETE) {
+				++i;
+				continue;
+			}
+			cl_ulong queued = 0, start = 0, end = 0;
+			const bool timed =
+				clGetEventProfilingInfo(pending.event, CL_PROFILING_COMMAND_QUEUED,
+					sizeof(queued), &queued, nullptr) == CL_SUCCESS &&
+				clGetEventProfilingInfo(pending.event, CL_PROFILING_COMMAND_START,
+					sizeof(start), &start, nullptr) == CL_SUCCESS &&
+				clGetEventProfilingInfo(pending.event, CL_PROFILING_COMMAND_END,
+					sizeof(end), &end, nullptr) == CL_SUCCESS;
+			if (timed) {
+				if (m_prof_base == 0)
+					m_prof_base = queued;
+				DispatchRecord& record = out[count++];
+				record.kernel = pending.kernel;
+				record.stream = pending.stream;
+				record.sequence = pending.sequence;
+				record.work_offset = pending.work_offset;
+				record.work_size = pending.work_size;
+				record.queue_ns = start - queued;
+				record.start_ns = start - m_prof_base;
+				record.end_ns = end - m_prof_base;
+			}
+			clReleaseEvent(pending.event);
+			m_pending.erase(m_pending.begin() + (long)i);
+		}
+		return count;
+	}
+
+	bool drain_profile_counters(unsigned* out, int count) override
+	{
+#ifndef HUSK_PROFILE
+		(void)out; (void)count;
+		return false;
+#else
+		if (!m_zone_counters || count <= 0) return false;
+		const int n = count < PROF_ZONE_COUNT ? count : PROF_ZONE_COUNT;
+		cl_int err = clEnqueueReadBuffer(m_queue, m_zone_counters, CL_TRUE,
+			0, (size_t)n * sizeof(unsigned), out, 0, nullptr, nullptr);
+		if (err != CL_SUCCESS) {
+			check_error(err, "drain_profile_counters");
+			return false;
+		}
+		const unsigned pattern = 0;
+		cl_event fill_done = nullptr;
+		err = clEnqueueFillBuffer(m_queue, m_zone_counters, &pattern,
+			sizeof(pattern), 0, PROF_ZONE_COUNT * sizeof(unsigned),
+			0, nullptr, &fill_done);
+		check_error(err, "zeroing zone counters");
+		if (err == CL_SUCCESS)
+			clReleaseEvent(fill_done);
+		return true;
+#endif
 	}
 
 	Stream create_stream() override
 	{
-		cl_int err;
-		cl_command_queue queue = clCreateCommandQueue(m_context, m_device, 0, &err);
-		if (err != CL_SUCCESS) {
-			check_error(err, "create_stream");
-			return {};
-		}
+		cl_command_queue queue = make_queue("create_stream");
+		if (!queue) return {};
 		uint32_t slot;
 		if (!m_free_stream_slots.empty()) {
 			slot = m_free_stream_slots.back();

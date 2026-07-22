@@ -119,6 +119,7 @@ int main(int argc, char** argv)
 	std::string input, output, lang, symbol;
 	std::vector<std::string> include_dirs;
 	bool text = false;
+	bool profile = false;
 
 	for (int i = 1; i < argc; ++i) {
 		const char* arg = argv[i];
@@ -132,6 +133,8 @@ int main(int argc, char** argv)
 			output = argv[++i];
 		else if (strcmp(arg, "--text") == 0)
 			text = true;
+		else if (strcmp(arg, "--profile") == 0)
+			profile = true;
 		else if (arg[0] != '-' && input.empty())
 			input = arg;
 		else {
@@ -151,8 +154,12 @@ int main(int argc, char** argv)
 	if (!resolve_includes(input, include_dirs, visited, resolved))
 		return 1;
 
-	const std::string translated =
-		lang == "msl" ? MSL_PRELUDE + dialect_to_msl(resolved) : resolved;
+	/* OpenCL stays uninjected; its runtime injects at compile */
+	if (profile && lang == "msl")
+		resolved = dialect_inject_prof(resolved);
+	const std::string translated = lang == "msl"
+		? (profile ? PROF_PRELUDE : "") + (MSL_PRELUDE + dialect_to_msl(resolved))
+		: resolved;
 
 	FILE* file = fopen(output.c_str(), "wb");
 	if (!file) {

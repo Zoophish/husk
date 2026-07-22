@@ -9,10 +9,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <string>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace husk {
@@ -90,6 +92,7 @@ struct KernelRecord {
 	id<MTLComputePipelineState> pipeline;
 	std::vector<StagedArg> args;
 	std::string name;
+	bool zone_counters = false;  /* entry carries the injected parameter */
 };
 
 /* Streams share the device's one queue; each carries a shared event
@@ -108,6 +111,16 @@ struct EventRecord {
 	uint64_t value = 0;
 	uint32_t generation = 0;
 	bool alive = false;
+};
+
+/* A profiled dispatch awaiting drain; times read once the cb completes. */
+struct PendingDispatch {
+	id<MTLCommandBuffer> cb;
+	const char* kernel;
+	uint64_t stream;
+	uint64_t sequence;
+	size_t work_offset;
+	size_t work_size;
 };
 
 /* A faulted command buffer (GPU watchdog kill, page fault) never runs
@@ -165,9 +178,20 @@ public:
 	std::string m_program_dir;
 
 	std::unordered_map<std::string, id<MTLLibrary>> m_programs;
+	std::unordered_set<std::string> m_injected_programs;
+	id<MTLBuffer> m_zone_counters = nil;
 
 	std::vector<KernelRecord> m_kernels;                  /* id = index + 1 */
+	std::deque<std::string> m_kernel_names;               /* records point into it */
 	std::unordered_map<std::string, uint64_t> m_kernel_ids;
+
+	/* Dispatch profiling. */
+	bool m_profiling = false;
+	uint64_t m_prof_sequence = 0;
+	double m_prof_base = 0.0;
+	std::deque<PendingDispatch> m_pending;
+	bool m_prof_drop_logged = false;
+	static constexpr size_t PROF_PENDING_CAP = 16384;
 
 	std::vector<DeviceMemRecord> m_mems;
 	std::vector<uint32_t> m_free_mem_slots;
@@ -187,11 +211,21 @@ public:
 			HUSK_ERROR("failed to create Metal command queue");
 			return false;
 		}
+#ifdef HUSK_PROFILE
+		m_zone_counters = [device newBufferWithLength:PROF_ZONE_COUNT * sizeof(unsigned)
+			options:MTLResourceStorageModeShared];
+		if (!m_zone_counters) {
+			HUSK_ERROR("failed to create zone counter buffer");
+			return false;
+		}
+		memset(m_zone_counters.contents, 0, PROF_ZONE_COUNT * sizeof(unsigned));
+#endif
 		return true;
 	}
 
 	void cleanup()
 	{
+		m_pending.clear();
 		m_default_stream = {};
 		m_streams.clear();
 		m_free_stream_slots.clear();
@@ -203,6 +237,8 @@ public:
 		m_kernels.clear();
 		m_kernel_ids.clear();
 		m_programs.clear();
+		m_injected_programs.clear();
+		m_zone_counters = nil;
 		m_last_transfer = nil;
 		m_queue = nil;
 		m_device = nil;
@@ -268,6 +304,7 @@ public:
 		}
 		id<MTLLibrary> library = build_source(source);
 		if (!library) return false;
+		note_injected(name, source);
 		m_programs[name] = library;
 		HUSK_INFO("compiled program: %s", name.c_str());
 		return true;
@@ -276,6 +313,17 @@ public:
 	void install_program(const std::string& name, id<MTLLibrary> library)
 	{
 		m_programs[name] = library;
+	}
+
+	/* MSL injection happened at translation, so the source text decides */
+	void note_injected(const std::string& name, const std::string& source)
+	{
+#ifdef HUSK_PROFILE
+		if (source.find("__husk_prof") != std::string::npos)
+			m_injected_programs.insert(name);
+#else
+		(void)name; (void)source;
+#endif
 	}
 
 	bool ensure_program(const ProgramDesc& desc) override
@@ -291,10 +339,19 @@ public:
 			return true;
 
 		id<MTLLibrary> library = nil;
-		if (desc.il && desc.il_size)
+		if (desc.il && desc.il_size) {
 			library = build_il(desc.il, desc.il_size);
-		if (!library && desc.msl)
+#ifdef HUSK_PROFILE
+			/* metallibs come from the same profile build */
+			if (library)
+				m_injected_programs.insert(desc.name);
+#endif
+		}
+		if (!library && desc.msl) {
 			library = build_source(desc.msl);
+			if (library)
+				note_injected(desc.name, desc.msl);
+		}
 		if (!library) {
 			HUSK_ERROR("ensure_program: no usable representation for '%s'", desc.name);
 			return false;
@@ -345,7 +402,10 @@ public:
 				(unsigned long)pipeline.threadExecutionWidth);
 		}
 
-		m_kernels.push_back(KernelRecord{ pipeline, {}, full_name });
+		const bool zone_counters =
+			m_injected_programs.find(program_name) != m_injected_programs.end();
+		m_kernels.push_back(KernelRecord{ pipeline, {}, full_name, zone_counters });
+		m_kernel_names.push_back(full_name);
 		const uint64_t id = (uint64_t)m_kernels.size();
 		m_kernel_ids[full_name] = id;
 		return { id };
@@ -494,6 +554,7 @@ public:
 	{
 		id<MTLLibrary> library = build_source(source);
 		if (!library) return false;
+		note_injected(name, source);
 		install_program(name, library);
 		return true;
 	}
@@ -583,6 +644,8 @@ public:
 			value_args.resize((value_args.size() + align - 1) / align * align, 0);
 			value_args.insert(value_args.end(), arg.bytes.begin(), arg.bytes.end());
 		}
+		if (record->zone_counters)
+			[encoder setBuffer:m_zone_counters offset:0 atIndex:slot++];
 		uint32_t offset[4] = {};
 		for (unsigned d = 0; global_work_offset && d < work_dim; ++d)
 			offset[d] = (uint32_t)global_work_offset[d];
@@ -625,10 +688,82 @@ public:
 						(cb.GPUStartTime - cb.kernelEndTime) * 1000.0);
 			}];
 		}
+		if (m_profiling)
+			note_dispatch(command_buffer, kernel, stream,
+				work_dim, global_work_size, global_work_offset);
 		[command_buffer encodeSignalEvent:s->event value:++s->counter];
 		[command_buffer commit];
 		}
 		return true;
+	}
+
+	void note_dispatch(id<MTLCommandBuffer> cb, Kernel kernel, Stream stream,
+	                   unsigned work_dim,
+	                   const size_t* global_work_size,
+	                   const size_t* global_work_offset)
+	{
+		if (m_pending.size() >= PROF_PENDING_CAP) {
+			if (!m_prof_drop_logged) {
+				HUSK_ERROR("dispatch profiling: pending cap reached, "
+					"dropping oldest records (drain more often)");
+				m_prof_drop_logged = true;
+			}
+			m_pending.pop_front();
+		}
+		size_t work_size = 1;
+		for (unsigned d = 0; d < work_dim; ++d)
+			work_size *= global_work_size[d];
+		m_pending.push_back(PendingDispatch{
+			cb, m_kernel_names[kernel.id - 1].c_str(), stream.id,
+			m_prof_sequence++,
+			global_work_offset ? global_work_offset[0] : 0, work_size });
+	}
+
+	bool set_dispatch_profiling(bool enabled) override
+	{
+		m_profiling = enabled;
+		return true;
+	}
+
+	bool drain_profile_counters(unsigned* out, int count) override
+	{
+		if (!m_zone_counters || count <= 0) return false;
+		const int n = count < PROF_ZONE_COUNT ? count : PROF_ZONE_COUNT;
+		memcpy(out, m_zone_counters.contents, (size_t)n * sizeof(unsigned));
+		memset(m_zone_counters.contents, 0, PROF_ZONE_COUNT * sizeof(unsigned));
+		return true;
+	}
+
+	int drain_dispatch_records(DispatchRecord* out, int capacity) override
+	{
+		int count = 0;
+		for (size_t i = 0; i < m_pending.size() && count < capacity; ) {
+			PendingDispatch& pending = m_pending[i];
+			const MTLCommandBufferStatus status = pending.cb.status;
+			if (status != MTLCommandBufferStatusCompleted &&
+			    status != MTLCommandBufferStatusError) {
+				++i;
+				continue;
+			}
+			if (status == MTLCommandBufferStatusCompleted) {
+				const double queued = pending.cb.kernelEndTime;
+				const double start = pending.cb.GPUStartTime;
+				const double end = pending.cb.GPUEndTime;
+				if (m_prof_base == 0.0)
+					m_prof_base = queued < start ? queued : start;
+				DispatchRecord& record = out[count++];
+				record.kernel = pending.kernel;
+				record.stream = pending.stream;
+				record.sequence = pending.sequence;
+				record.work_offset = pending.work_offset;
+				record.work_size = pending.work_size;
+				record.queue_ns = start > queued ? (uint64_t)((start - queued) * 1e9) : 0;
+				record.start_ns = (uint64_t)((start - m_prof_base) * 1e9);
+				record.end_ns = (uint64_t)((end - m_prof_base) * 1e9);
+			}
+			m_pending.erase(m_pending.begin() + (long)i);
+		}
+		return count;
 	}
 
 	Stream create_stream() override

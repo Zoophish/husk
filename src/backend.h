@@ -40,6 +40,13 @@ public:
 	                        const size_t* global_work_offset,
 	                        Stream stream) = 0;
 
+	/* Optional: defaults report dispatch profiling unsupported. */
+	virtual bool set_dispatch_profiling(bool enabled) { (void)enabled; return false; }
+	virtual int drain_dispatch_records(DispatchRecord* out, int capacity)
+	{ (void)out; (void)capacity; return 0; }
+	virtual bool drain_profile_counters(unsigned* out, int count)
+	{ (void)out; (void)count; return false; }
+
 	virtual Stream create_stream() = 0;
 	virtual void release_stream(Stream stream) = 0;
 	virtual Event record_event(Stream stream) = 0;

@@ -6,9 +6,8 @@
 
      - Every pointer carries an explicit address-space qualifier
        (__private T*, never bare T*).
-     - Vector literals are constructor-style: float4(a, b, c), never
-       the (float4)(a, b, c) cast form.
-     - __kernel parameter lists are written out literally — no macros;
+     - Vector literals are constructor-style: float4(a, b, c).
+     - __kernel parameter lists are written out literally (no macros) since
        the signature rewrite below cannot see through them.
 
    With those held, the whole dialect maps through the preprocessor:
@@ -70,8 +69,44 @@ inline uint atomic_or(volatile threadgroup uint* p, uint v)
 { return atomic_fetch_or_explicit((volatile threadgroup atomic_uint*)p, v, memory_order_relaxed); }
 inline float vload_half(size_t i, const device half* p) { return (float)p[i]; }
 inline void vstore_half(float v, size_t i, device half* p) { p[i] = (half)v; }
+#ifndef HUSK_PROF
+#define HUSK_PROF 0
+#define HUSK_PROF_ADD(zone, count)
+#endif
 #line 1
 )";
+
+/* HUSK_PROFILE builds prepend this ahead of the prelude: entries gain
+   an injected __husk_prof parameter and the counting macro is live. */
+static const char* PROF_PRELUDE =
+	"#define HUSK_PROF 1\n"
+	"#define HUSK_PROF_ADD(zone, count) atomic_add(&__husk_prof[(zone)], (uint)(count))\n";
+
+/* Append the zone-counter parameter to every entry signature
+   (prototypes included, so declarations stay consistent). */
+inline std::string dialect_inject_prof(const std::string& source)
+{
+	std::string out = source;
+	size_t pos = 0;
+	while ((pos = out.find("__kernel", pos)) != std::string::npos) {
+		const size_t open = out.find('(', pos);
+		if (open == std::string::npos)
+			break;
+		size_t close = open + 1;
+		for (int depth = 1; close < out.size() && depth > 0; ++close) {
+			if (out[close] == '(') depth++;
+			if (out[close] == ')') depth--;
+		}
+		close--;  /* at the closing ')' */
+		const size_t body = out.find_first_not_of(" \t\n", open + 1);
+		const bool empty = body != std::string::npos && out[body] == ')';
+		const std::string param =
+			std::string(empty ? "" : ", ") + "__global uint *__husk_prof";
+		out.insert(close, param);
+		pos = close + param.size() + 1;
+	}
+	return out;
+}
 
 /* Comments inside a parameter must not reach classification: a '*'
    in comment text would read as a pointer declarator. */

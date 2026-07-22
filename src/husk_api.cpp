@@ -3,8 +3,10 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 
 #ifdef _WIN32
@@ -149,6 +151,7 @@ Device* Runtime::create_device(const DeviceInfo& info)
 
 	Device* device = new Device();
 	device->imp = backend;
+	device->init_prof_dump();
 	return device;
 }
 
@@ -168,10 +171,105 @@ Device* Runtime::create_default_device(DeviceType preferred)
 
 /* ---- Device ---- */
 
+/* HUSK_PROF_DUMP sink: raw drained records plus a rollup at teardown.
+   Truncated per run so repeated captures replace, never accumulate. */
+class Device::ProfDump {
+public:
+	FILE* file = nullptr;
+
+	struct Agg { uint64_t exec_ns = 0, max_ns = 0, queue_ns = 0; int n = 0; };
+	std::map<std::string, Agg> per_kernel;
+	uint64_t zone_totals[PROF_ZONE_COUNT] = {};
+	int zone_count = 0;
+	uint64_t drains = 0;
+
+	explicit ProfDump(const char* path)
+	{
+		file = fopen(path, "w");
+		if (!file)
+			log_error("HUSK_PROF_DUMP: cannot write %s", path);
+	}
+
+	void write_records(const DispatchRecord* records, int count)
+	{
+		for (int i = 0; i < count; ++i) {
+			const DispatchRecord& r = records[i];
+			fprintf(file,
+				"disp\t%llu\t%s\t%llu\t%zu\t%zu\t%llu\t%llu\t%llu\n",
+				(unsigned long long)r.sequence, r.kernel,
+				(unsigned long long)r.stream, r.work_offset, r.work_size,
+				(unsigned long long)r.queue_ns,
+				(unsigned long long)r.start_ns,
+				(unsigned long long)r.end_ns);
+			Agg& agg = per_kernel[r.kernel];
+			const uint64_t exec = r.end_ns - r.start_ns;
+			agg.exec_ns += exec;
+			agg.max_ns = exec > agg.max_ns ? exec : agg.max_ns;
+			agg.queue_ns += r.queue_ns;
+			agg.n++;
+		}
+		if (count)
+			fflush(file);
+	}
+
+	void write_zones(const unsigned* zones, int count)
+	{
+		fprintf(file, "zones\t%llu", (unsigned long long)drains++);
+		for (int i = 0; i < count; ++i) {
+			fprintf(file, "\t%u", zones[i]);
+			if (i < PROF_ZONE_COUNT)
+				zone_totals[i] += zones[i];
+		}
+		fputc('\n', file);
+		zone_count = count > zone_count ? count : zone_count;
+	}
+
+	void write_rollup()
+	{
+		fprintf(file, "# rollup: kernel n exec_ms max_ms queue_ms\n");
+		for (const auto& entry : per_kernel) {
+			const Agg& agg = entry.second;
+			fprintf(file, "kernel\t%s\t%d\t%.3f\t%.3f\t%.3f\n",
+				entry.first.c_str(), agg.n,
+				agg.exec_ns / 1e6, agg.max_ns / 1e6, agg.queue_ns / 1e6);
+		}
+		if (zone_count) {
+			fprintf(file, "zones_total");
+			for (int i = 0; i < zone_count; ++i)
+				fprintf(file, "\t%llu", (unsigned long long)zone_totals[i]);
+			fputc('\n', file);
+		}
+	}
+};
+
 Device::Device() : imp(nullptr) {}
+
+void Device::init_prof_dump()
+{
+	const char* path = getenv("HUSK_PROF_DUMP");
+	if (!path || !path[0])
+		return;
+	dump = new ProfDump(path);
+	if (!dump->file) {
+		delete dump;
+		dump = nullptr;
+		return;
+	}
+	imp->set_dispatch_profiling(true);
+}
 
 Device::~Device()
 {
+	if (dump) {
+		/* whatever completed but was never drained */
+		DispatchRecord records[256];
+		int count;
+		while ((count = imp->drain_dispatch_records(records, 256)) > 0)
+			dump->write_records(records, count);
+		dump->write_rollup();
+		fclose(dump->file);
+		delete dump;
+	}
 	delete imp;
 }
 
@@ -247,6 +345,28 @@ bool Device::run_kernel(
 {
 	return imp->run_kernel(kernel, work_dim,
 		global_work_size, local_work_size, global_work_offset, stream);
+}
+
+bool Device::set_dispatch_profiling(bool enabled)
+{
+	return imp->set_dispatch_profiling(enabled);
+}
+
+int Device::drain_dispatch_records(DispatchRecord* out, int capacity)
+{
+	const int count = imp->drain_dispatch_records(out, capacity);
+	if (dump && count > 0)
+		dump->write_records(out, count);
+	return count;
+}
+
+bool Device::drain_profile_counters(unsigned* out, int count)
+{
+	if (!imp->drain_profile_counters(out, count))
+		return false;
+	if (dump)
+		dump->write_zones(out, count);
+	return true;
 }
 
 Stream Device::create_stream()

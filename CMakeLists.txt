@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.18)
 project(husk CXX)
 
+option(HUSK_PROFILE "Instrument kernels with zone counters" OFF)
+
 include(cmake/husk_programs.cmake)
 include(cmake/husk_toolchains.cmake)
 
@@ -36,6 +38,9 @@ endif()
 add_executable(husk_kernel_tool tools/kernel_tool.cpp)
 
 add_library(husk STATIC src/husk_api.cpp src/husk_c.cpp)
+if(HUSK_PROFILE)
+    target_compile_definitions(husk PRIVATE HUSK_PROFILE)
+endif()
 if(HUSK_BACKEND_OPENCL)
     find_package(OpenCL REQUIRED)
     target_sources(husk PRIVATE src/husk_opencl.cpp)
@@ -69,7 +74,8 @@ if(HUSK_BUILD_TESTS)
             OUTPUT "${HUSK_TEST_KERNEL_DIR}/vec_ops.metal"
             COMMAND husk_kernel_tool "${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/vec_ops.cl"
                 -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels"
-                --lang msl --text -o "${HUSK_TEST_KERNEL_DIR}/vec_ops.metal"
+                --lang msl --text ${HUSK_KERNEL_TOOL_PROFILE_ARG}
+                -o "${HUSK_TEST_KERNEL_DIR}/vec_ops.metal"
             DEPENDS tests/kernels/vec_ops.cl tests/kernels/vec_ops_common.h husk_kernel_tool
             VERBATIM)
         add_custom_target(husk_test_metal_kernels ALL

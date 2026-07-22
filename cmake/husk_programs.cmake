@@ -30,6 +30,11 @@ set(HUSK_PROGRAM_DIRECTORY "" CACHE STRING
 # enable embedded sources
 option(HUSK_EMBED_PROGRAMS "Embed declared kernel programs in the target" ON)
 
+set(HUSK_KERNEL_TOOL_PROFILE_ARG "")
+if(HUSK_PROFILE)
+	set(HUSK_KERNEL_TOOL_PROFILE_ARG --profile)
+endif()
+
 function(husk_add_program name)
 	cmake_parse_arguments(ARG "" "SOURCE" "INCLUDE_DIRS" ${ARGN})
 	if(NOT ARG_SOURCE)
@@ -67,6 +72,59 @@ function(husk_add_programs)
 	if(declared EQUAL 0)
 		message(FATAL_ERROR "husk_add_programs: no listed source defines a __kernel entry point")
 	endif()
+endfunction()
+
+# husk_stage_programs(<dir> TARGET <name> [HEADERS <file>...])
+#     Copies every .cl of the declared programs' include directories,
+#     plus the listed headers, into <dir> for directory loading.
+#     Building <name> refreshes the copies of anything edited.
+function(husk_stage_programs dir)
+	cmake_parse_arguments(ARG "" "TARGET" "HEADERS" ${ARGN})
+	if(NOT ARG_TARGET)
+		message(FATAL_ERROR "husk_stage_programs: TARGET is required")
+	endif()
+	get_property(programs GLOBAL PROPERTY HUSK_PROGRAMS)
+	if(NOT programs)
+		message(FATAL_ERROR "husk_stage_programs: no programs declared")
+	endif()
+	list(REMOVE_DUPLICATES programs)
+
+	set(files "")
+	foreach(name ${programs})
+		get_property(source GLOBAL PROPERTY HUSK_PROGRAM_${name}_SOURCE)
+		get_property(include_dirs GLOBAL PROPERTY HUSK_PROGRAM_${name}_INCLUDE_DIRS)
+		list(APPEND files "${source}")
+		foreach(inc ${include_dirs})
+			file(GLOB inc_sources CONFIGURE_DEPENDS "${inc}/*.cl")
+			list(APPEND files ${inc_sources})
+		endforeach()
+	endforeach()
+	foreach(header ${ARG_HEADERS})
+		get_filename_component(header "${header}" ABSOLUTE)
+		list(APPEND files "${header}")
+	endforeach()
+	list(REMOVE_DUPLICATES files)
+
+	set(outputs "")
+	set(basenames "")
+	foreach(file ${files})
+		get_filename_component(fname "${file}" NAME)
+		if(fname IN_LIST basenames)
+			message(FATAL_ERROR
+				"husk_stage_programs: duplicate staged name '${fname}'")
+		endif()
+		list(APPEND basenames "${fname}")
+		set(out "${dir}/${fname}")
+		add_custom_command(
+			OUTPUT "${out}"
+			COMMAND ${CMAKE_COMMAND} -E make_directory "${dir}"
+			COMMAND ${CMAKE_COMMAND} -E copy "${file}" "${out}"
+			DEPENDS "${file}"
+			COMMENT "Staging ${fname}"
+			VERBATIM)
+		list(APPEND outputs "${out}")
+	endforeach()
+	add_custom_target(${ARG_TARGET} ALL DEPENDS ${outputs})
 endfunction()
 
 function(husk_embed_programs target)
@@ -120,7 +178,7 @@ function(husk_embed_programs target)
 			add_custom_command(
 				OUTPUT "${inl}"
 				COMMAND husk_kernel_tool "${source}" ${include_args}
-					--lang msl --name ${name}_msl -o "${inl}"
+					--lang msl --name ${name}_msl ${HUSK_KERNEL_TOOL_PROFILE_ARG} -o "${inl}"
 				DEPENDS ${deps} husk_kernel_tool
 				COMMENT "Embedding kernel program ${name} (msl)"
 				VERBATIM)

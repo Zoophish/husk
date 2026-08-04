@@ -69,6 +69,8 @@ inline uint atomic_or(volatile threadgroup uint* p, uint v)
 { return atomic_fetch_or_explicit((volatile threadgroup atomic_uint*)p, v, memory_order_relaxed); }
 inline float vload_half(size_t i, const device half* p) { return (float)p[i]; }
 inline void vstore_half(float v, size_t i, device half* p) { p[i] = (half)v; }
+inline float as_float(uint x) { return as_type<float>(x); }
+inline uint as_uint(float x) { return as_type<uint>(x); }
 #ifndef HUSK_PROF
 #define HUSK_PROF 0
 #define HUSK_PROF_ADD(zone, count)

@@ -131,6 +131,38 @@ bool husk_run_kernel(husk_device* device, husk_kernel kernel, unsigned work_dim,
                      const size_t* global_work_offset,
                      husk_stream stream);
 
+/* ---- Profiling ---- */
+
+/* Zone slots in the kernel profiling counter buffer (HUSK_PROFILE
+   builds). Zone indices are the application's to assign. */
+enum { HUSK_PROF_ZONE_COUNT = 64 };
+
+/* One kernel dispatch timed by the device. Timestamps are nanoseconds
+   on a per-device monotonic base. */
+typedef struct husk_dispatch_record {
+	const char* kernel;     /* "program::kernel", device-owned */
+	uint64_t stream;        /* stream id; 0 = default */
+	uint64_t sequence;      /* dispatch order across the device */
+	size_t work_offset;     /* global work offset, dim 0 */
+	size_t work_size;       /* work items, product of dims */
+	uint64_t queue_ns;      /* enqueue-to-execution wait */
+	uint64_t start_ns;      /* execution start */
+	uint64_t end_ns;        /* end - start = execution time */
+} husk_dispatch_record;
+
+/* Time every subsequent dispatch on the device. False if the backend
+   cannot time dispatches. */
+bool husk_set_dispatch_profiling(husk_device* device, bool enabled);
+
+/* Move completed records into out; returns the count. In-flight
+   dispatches keep their records for a later drain. */
+int husk_drain_dispatch_records(husk_device* device,
+                                husk_dispatch_record* out, int capacity);
+
+/* Read and zero the kernel zone counters (HUSK_PROF_ADD in kernel
+   code). False when the build is not instrumented. */
+bool husk_drain_profile_counters(husk_device* device, unsigned* out, int count);
+
 /* ---- Streams ----
 
    Dispatches on one stream run in order. Across streams, and between

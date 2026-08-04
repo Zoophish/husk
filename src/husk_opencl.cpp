@@ -1,6 +1,12 @@
 /* OpenCL 1.2 backend. */
 
 #include "backend.h"
+
+/* Released buffers are destroyed at the next default-queue finish:
+   Apple's runtime mishandles immediate release with work in flight. */
+#ifndef HUSK_DEFERRED_BUFFER_RELEASE
+#define HUSK_DEFERRED_BUFFER_RELEASE 1
+#endif
 #ifdef HUSK_PROFILE
 #include "../tools/kernel_dialect.h"
 #endif
@@ -11,6 +17,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <mutex>
 #include <unordered_set>
 #include <fstream>
 #include <string>
@@ -75,6 +82,14 @@ static void check_error(cl_int error, const char* operation)
 {
 	if (error != CL_SUCCESS)
 		HUSK_ERROR("OpenCL error during %s: %s (%d)", operation, cl_error_name(error), error);
+}
+
+/* The runtime reports rich diagnostics (including async failures that
+   otherwise end in a bare trap) only through the context callback. */
+static void CL_CALLBACK context_notify(
+	const char* errinfo, const void*, size_t, void*)
+{
+	HUSK_ERROR("OpenCL runtime: %s", errinfo);
 }
 
 /* ---- File helpers ---- */
@@ -305,6 +320,10 @@ public:
 	std::vector<uint32_t> m_free_mem_slots;
 	size_t m_total_allocated = 0;
 
+	/* Released cl_mems awaiting a device-idle point (drain_retired). */
+	std::vector<cl_mem> m_retired_mems;
+	std::mutex m_retired_mutex;
+
 	std::vector<StreamRecord> m_streams;
 	std::vector<uint32_t> m_free_stream_slots;
 	std::vector<EventRecord> m_events;
@@ -325,7 +344,7 @@ public:
 		m_prof_queues = gpu_log_enabled();
 
 		cl_int err;
-		m_context = clCreateContext(nullptr, 1, &m_device, nullptr, nullptr, &err);
+		m_context = clCreateContext(nullptr, 1, &m_device, context_notify, nullptr, &err);
 		check_error(err, "creating context");
 		if (err != CL_SUCCESS) return false;
 
@@ -366,6 +385,7 @@ public:
 		m_streams.clear();
 		m_free_stream_slots.clear();
 
+		drain_retired();
 		for (DeviceMemRecord& mem : m_mems) {
 			if (mem.clmem) clReleaseMemObject(mem.clmem);
 		}
@@ -1123,6 +1143,8 @@ public:
 		cl_command_queue queue = resolve_stream(stream, "finish_stream");
 		if (!queue) return;
 		check_error(clFinish(queue), "finish_stream");
+		if (queue == m_queue)
+			drain_retired();
 	}
 
 	Buffer create_buffer(size_t size, MemFlag flags) override
@@ -1225,12 +1247,27 @@ public:
 		if (!mem) return;
 		DeviceMemRecord* record = resolve_mem_record(mem, "release_buffer");
 		if (!record) return;
+#if HUSK_DEFERRED_BUFFER_RELEASE
+		{
+			std::lock_guard<std::mutex> lock(m_retired_mutex);
+			m_retired_mems.push_back(record->clmem);
+		}
+#else
 		clReleaseMemObject(record->clmem);
+#endif
 		m_total_allocated -= record->size;
 		record->clmem = nullptr;
 		record->size = 0;
 		record->generation++;
 		m_free_mem_slots.push_back((uint32_t)(mem.id & 0xffffffffu) - 1);
+	}
+
+	void drain_retired()
+	{
+		std::lock_guard<std::mutex> lock(m_retired_mutex);
+		for (cl_mem mem : m_retired_mems)
+			clReleaseMemObject(mem);
+		m_retired_mems.clear();
 	}
 
 	size_t total_allocated() const override
@@ -1256,6 +1293,7 @@ public:
 			if (stream.queue)
 				check_error(clFinish(stream.queue), "finish stream");
 		check_error(clFinish(m_queue), "finish");
+		drain_retired();
 	}
 
 	void finish_transfers() override

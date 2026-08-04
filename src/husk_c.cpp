@@ -145,6 +145,27 @@ bool husk_run_kernel(husk_device* device, husk_kernel kernel, unsigned work_dim,
 		global_work_size, local_work_size, global_work_offset, cpp(stream));
 }
 
+/* ---- Profiling ---- */
+
+bool husk_set_dispatch_profiling(husk_device* device, bool enabled)
+{
+	return cpp(device)->set_dispatch_profiling(enabled);
+}
+
+int husk_drain_dispatch_records(husk_device* device,
+                                husk_dispatch_record* out, int capacity)
+{
+	static_assert(sizeof(husk_dispatch_record) == sizeof(husk::DispatchRecord),
+		"C dispatch record must match the C++ layout");
+	return cpp(device)->drain_dispatch_records(
+		(husk::DispatchRecord*)out, capacity);
+}
+
+bool husk_drain_profile_counters(husk_device* device, unsigned* out, int count)
+{
+	return cpp(device)->drain_profile_counters(out, count);
+}
+
 /* ---- Streams ---- */
 
 husk_stream husk_create_stream(husk_device* device)

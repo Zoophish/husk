@@ -147,6 +147,7 @@ Conventions:
 | Atomics (32-bit) | `atomic_inc` `atomic_add` `atomic_or` |
 | Vector constructors | `float2` `float3` `float4` `int4` |
 | Half storage | `vload_half` `vstore_half` |
+| Bit casts | `as_float` `as_uint` |
 | Local memory | fixed-size `__local` arrays in the kernel body |
 
 </details>

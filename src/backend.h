@@ -32,7 +32,8 @@ public:
 	virtual bool load_program_from_directory(const char* name) = 0;
 
 	virtual Kernel get_kernel(const char* program, const char* kernel) = 0;
-	virtual bool set_kernel_arg(Kernel kernel, unsigned arg_index, const void* data, size_t size) = 0;
+	virtual bool set_kernel_arg(Kernel kernel, unsigned arg_index, const void* data,
+	                            size_t size, size_t align) = 0;
 	virtual bool set_mem_arg(Kernel kernel, unsigned& arg_index, Buffer mem) = 0;
 	virtual bool run_kernel(Kernel kernel, unsigned work_dim,
 	                        const size_t* global_work_size,

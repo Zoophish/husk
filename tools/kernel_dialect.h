@@ -24,7 +24,9 @@
    staged arguments and the dispatch offset to the same layout.
 
    A construct outside the dialect fails at Metal compile time with the
-   translated source in the log. */
+   translated source in the log — except C-style vector literals, which
+   Metal accepts with different semantics; dialect_check rejects those
+   at build time. */
 
 #include <cctype>
 #include <string>
@@ -70,7 +72,9 @@ inline uint atomic_or(volatile threadgroup uint* p, uint v)
 inline float vload_half(size_t i, const device half* p) { return (float)p[i]; }
 inline void vstore_half(float v, size_t i, device half* p) { p[i] = (half)v; }
 inline float as_float(uint x) { return as_type<float>(x); }
+inline float as_float(int x) { return as_type<float>(x); }
 inline uint as_uint(float x) { return as_type<uint>(x); }
+inline int as_int(float x) { return as_type<int>(x); }
 #ifndef HUSK_PROF
 #define HUSK_PROF 0
 #define HUSK_PROF_ADD(zone, count)
@@ -108,6 +112,54 @@ inline std::string dialect_inject_prof(const std::string& source)
 		pos = close + param.size() + 1;
 	}
 	return out;
+}
+
+/* C-style vector literals are the one dialect violation Metal accepts
+   with the wrong meaning instead of rejecting: (float2)(x, y) parses
+   in MSL as a comma-expression cast and broadcasts the last element.
+   Catch them before translation. */
+inline bool dialect_check(const std::string& source, std::string& error)
+{
+	/* blank comments in place, preserving line numbers */
+	std::string s = source;
+	for (size_t i = 0; i + 1 < s.size(); ++i) {
+		if (s[i] == '/' && (s[i + 1] == '*' || s[i + 1] == '/')) {
+			const bool block = s[i + 1] == '*';
+			size_t end = block ? s.find("*/", i + 2) : s.find('\n', i + 2);
+			if (end == std::string::npos) end = s.size();
+			else if (block) end += 2;
+			for (size_t j = i; j < end; ++j)
+				if (s[j] != '\n') s[j] = ' ';
+			i = end - 1;
+		}
+	}
+	static const char* bases[] = { "float", "int", "uint", "half", "char",
+		"uchar", "short", "ushort", "long", "ulong", "double" };
+	static const char* widths[] = { "2", "3", "4", "8", "16" };
+	size_t line = 1;
+	for (size_t i = 0; i < s.size(); ++i) {
+		if (s[i] == '\n') { line++; continue; }
+		if (s[i] != '(') continue;
+		for (const char* base : bases)
+		for (const char* width : widths) {
+			const std::string type = std::string(base) + width;
+			size_t j = i + 1;
+			if (s.compare(j, type.size(), type) != 0)
+				continue;
+			j += type.size();
+			while (j < s.size() && isspace((unsigned char)s[j])) j++;
+			if (j >= s.size() || s[j] != ')') continue;
+			j++;
+			while (j < s.size() && isspace((unsigned char)s[j])) j++;
+			if (j < s.size() && s[j] == '(') {
+				error = "line " + std::to_string(line) +
+					": C-style vector literal (" + type + ")(...) reads as"
+					" a comma-expression cast in MSL; write " + type + "(...)";
+				return false;
+			}
+		}
+	}
+	return true;
 }
 
 /* Comments inside a parameter must not reach classification: a '*'

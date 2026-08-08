@@ -154,6 +154,13 @@ int main(int argc, char** argv)
 	if (!resolve_includes(input, include_dirs, visited, resolved))
 		return 1;
 
+	std::string dialect_error;
+	if (!dialect_check(resolved, dialect_error)) {
+		fprintf(stderr, "kernel_tool: %s: %s\n",
+			input.c_str(), dialect_error.c_str());
+		return 1;
+	}
+
 	/* OpenCL stays uninjected; its runtime injects at compile */
 	if (profile && lang == "msl")
 		resolved = dialect_inject_prof(resolved);

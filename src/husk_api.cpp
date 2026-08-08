@@ -325,9 +325,10 @@ Kernel Device::get_kernel(const char* program, const char* kernel)
 	return imp->get_kernel(program, kernel);
 }
 
-bool Device::set_kernel_arg(Kernel kernel, unsigned arg_index, const void* data, size_t size)
+bool Device::set_kernel_arg(Kernel kernel, unsigned arg_index, const void* data,
+                            size_t size, size_t align)
 {
-	return imp->set_kernel_arg(kernel, arg_index, data, size);
+	return imp->set_kernel_arg(kernel, arg_index, data, size, align);
 }
 
 bool Device::set_mem_arg(Kernel kernel, unsigned& arg_index, Buffer mem)

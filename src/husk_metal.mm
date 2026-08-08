@@ -86,6 +86,7 @@ struct StagedArg {
 	unsigned index;
 	id<MTLBuffer> buffer;             /* set for buffer args */
 	std::vector<unsigned char> bytes; /* set for by-value args */
+	size_t align = 0;                 /* host type alignment; 0 = from size */
 };
 
 struct KernelRecord {
@@ -425,7 +426,7 @@ public:
 	/* Kept ordered by index — dispatch packs by-value arguments in
 	   argument order. */
 	void stage_arg(KernelRecord& kernel, unsigned index,
-	               id<MTLBuffer> buffer, const void* data, size_t size)
+	               id<MTLBuffer> buffer, const void* data, size_t size, size_t align)
 	{
 		auto it = kernel.args.begin();
 		while (it != kernel.args.end() && it->index < index)
@@ -435,6 +436,7 @@ public:
 		it->buffer = buffer;
 		it->bytes.assign((const unsigned char*)data,
 			(const unsigned char*)data + (data ? size : 0));
+		it->align = align;
 	}
 
 	/* ---- Buffers ---- */
@@ -582,11 +584,12 @@ public:
 		return get_kernel(std::string(program), std::string(kernel));
 	}
 
-	bool set_kernel_arg(Kernel kernel, unsigned arg_index, const void* data, size_t size) override
+	bool set_kernel_arg(Kernel kernel, unsigned arg_index, const void* data,
+	                    size_t size, size_t align) override
 	{
 		KernelRecord* record = resolve_kernel(kernel, "set_kernel_arg");
 		if (!record) return false;
-		stage_arg(*record, arg_index, nil, data, size);
+		stage_arg(*record, arg_index, nil, data, size, align);
 		return true;
 	}
 
@@ -596,7 +599,7 @@ public:
 		if (!record) return false;
 		DeviceMemRecord* mem_record = resolve_mem_record(mem, "set_mem_arg");
 		if (!mem_record) return false;
-		stage_arg(*record, arg_index, mem_record->buffer, nullptr, 0);
+		stage_arg(*record, arg_index, mem_record->buffer, nullptr, 0, 0);
 		arg_index++;
 		return true;
 	}
@@ -629,10 +632,10 @@ public:
 		/* Buffer arguments take consecutive bindings in argument order.
 		   By-value arguments pack into one struct bound after them,
 		   mirroring the entry rewrite in the shared dialect (see
-		   kernel_dialect.h): members in argument order, each aligned
-		   to its own size, which is MSL layout for the scalar and
-		   vector types the dialect passes by value, then the global
-		   work offset as a trailing uint3. */
+		   kernel_dialect.h): members in argument order, each at its
+		   staged host alignment, matching MSL struct layout as long as
+		   the host type mirrors the device type. The global work offset
+		   trails as a uint3. */
 		unsigned slot = 0;
 		std::vector<unsigned char> value_args;
 		for (const StagedArg& arg : record->args) {
@@ -640,7 +643,9 @@ public:
 				[encoder setBuffer:arg.buffer offset:0 atIndex:slot++];
 				continue;
 			}
-			const size_t align = arg.bytes.empty() ? 1 : arg.bytes.size();
+			const size_t align = arg.align ? arg.align
+				: arg.bytes.empty() ? 1
+				: arg.bytes.size() < 16 ? arg.bytes.size() : 16;
 			value_args.resize((value_args.size() + align - 1) / align * align, 0);
 			value_args.insert(value_args.end(), arg.bytes.begin(), arg.bytes.end());
 		}

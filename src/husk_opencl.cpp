@@ -873,7 +873,9 @@ public:
 		return get_kernel(std::string(program), std::string(kernel));
 	}
 
-	bool set_kernel_arg(Kernel kernel, unsigned arg_index, const void* data, size_t size) override
+	/* The driver owns the argument ABI; align is unused. */
+	bool set_kernel_arg(Kernel kernel, unsigned arg_index, const void* data,
+	                    size_t size, size_t) override
 	{
 		cl_kernel clk = resolve_kernel(kernel, "set_kernel_arg");
 		if (!clk) return false;

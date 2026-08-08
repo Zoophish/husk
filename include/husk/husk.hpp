@@ -188,7 +188,10 @@ public:
 
 	/* ---- Kernel arguments ---- */
 
-	bool set_kernel_arg(Kernel kernel, unsigned arg_index, const void* data, size_t size);
+	/* align is the host type's alignment, for backends that lay out
+	   by-value arguments themselves; 0 derives it from size. */
+	bool set_kernel_arg(Kernel kernel, unsigned arg_index, const void* data,
+	                    size_t size, size_t align = 0);
 
 	/* Buffer arg: resolves the handle to a device pointer. */
 	bool set_mem_arg(Kernel kernel, unsigned& arg_index, Buffer mem);
@@ -199,7 +202,7 @@ public:
 	{
 		static_assert(!is_pointer<T>::value,
 			"raw pointers are not kernel arguments; pass a Buffer");
-		return set_kernel_arg(kernel, arg_index++, &value, sizeof(T));
+		return set_kernel_arg(kernel, arg_index++, &value, sizeof(T), alignof(T));
 	}
 
 	/* Set every argument in declaration order. Buffers resolve to

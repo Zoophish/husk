@@ -7,17 +7,15 @@
 #ifndef HUSK_DEFERRED_BUFFER_RELEASE
 #define HUSK_DEFERRED_BUFFER_RELEASE 1
 #endif
-#ifdef HUSK_PROFILE
-#include "../tools/kernel_dialect.h"
-#endif
-
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
 #include <mutex>
+#include <thread>
 #include <unordered_set>
 #include <fstream>
 #include <string>
@@ -82,6 +80,57 @@ static void check_error(cl_int error, const char* operation)
 {
 	if (error != CL_SUCCESS)
 		HUSK_ERROR("OpenCL error during %s: %s (%d)", operation, cl_error_name(error), error);
+}
+
+/* Bounded completion wait — the OpenCL twin of the Metal backend's
+   wait_stream: a faulted or wedged queue never completes its commands,
+   and an unbounded block freezes the host (and, through the driver's
+   submission locks, eventually the window server). Past the deadline
+   the work is dead: log and abandon. */
+#define HUSK_STREAM_WAIT_MS 10000
+
+static bool wait_event_bounded(cl_event evt, const char* operation)
+{
+	int waited_us = 0;
+	while (waited_us < HUSK_STREAM_WAIT_MS * 1000) {
+		cl_int status = 0;
+		const cl_int err = clGetEventInfo(
+			evt, CL_EVENT_COMMAND_EXECUTION_STATUS,
+			sizeof(status), &status, nullptr);
+		if (err != CL_SUCCESS) {
+			check_error(err, operation);
+			return false;
+		}
+		if (status == CL_COMPLETE)
+			return true;
+		if (status < 0) {
+			check_error(status, operation);
+			return false;
+		}
+		/* Fine-grained at first, then coarse. */
+		const int step = waited_us < 10000 ? 50 : 1000;
+		std::this_thread::sleep_for(std::chrono::microseconds(step));
+		waited_us += step;
+	}
+	HUSK_ERROR("%s: device work did not complete within %d ms "
+		"(faulted or wedged queue) — abandoning the wait",
+		operation, HUSK_STREAM_WAIT_MS);
+	return false;
+}
+
+/* Bounded clFinish: a marker event stands in for the queue's tail. */
+static bool finish_queue_bounded(cl_command_queue queue, const char* operation)
+{
+	cl_event evt = nullptr;
+	const cl_int err = clEnqueueMarkerWithWaitList(queue, 0, nullptr, &evt);
+	if (err != CL_SUCCESS) {
+		check_error(err, operation);
+		return false;
+	}
+	clFlush(queue);
+	const bool ok = wait_event_bounded(evt, operation);
+	clReleaseEvent(evt);
+	return ok;
 }
 
 /* The runtime reports rich diagnostics (including async failures that
@@ -415,47 +464,21 @@ public:
 
 	/* ---- Program loading ---- */
 
-	/* The dialect writes vector literals constructor-style: float4(a, b, c).
-	   Metal reads that natively; OpenCL maps it back to the cast form here.
-	   Function-like macros only expand before a '(', so other uses of the
-	   type names pass through. */
-	static constexpr const char* CL_PRELUDE =
-		"#define float2(...) ((float2)(__VA_ARGS__))\n"
-		"#define float3(...) ((float3)(__VA_ARGS__))\n"
-		"#define float4(...) ((float4)(__VA_ARGS__))\n"
-		"#define int4(...) ((int4)(__VA_ARGS__))\n"
-		"#ifndef HUSK_PROF\n"
-		"#define HUSK_PROF 0\n"
-		"#define HUSK_PROF_ADD(zone, count)\n"
-		"#endif\n"
-		"#line 1\n";
-
-	cl_program build_source(const std::string& raw_source, const std::string& include_dir)
+	/* Sources arrive fully translated by the build (tools/kernel_tool):
+	   compatibility defines prepended, includes resolved, profile
+	   parameter injected. */
+	cl_program build_source(const std::string& source)
 	{
-#ifdef HUSK_PROFILE
-		const std::string source = dialect_inject_prof(raw_source);
-		const char* srcs[3] = { PROF_PRELUDE, CL_PRELUDE, source.c_str() };
-		size_t lens[3] = { strlen(PROF_PRELUDE), strlen(CL_PRELUDE), source.size() };
-		const cl_uint src_count = 3;
-#else
-		const std::string& source = raw_source;
-		const char* srcs[2] = { CL_PRELUDE, source.c_str() };
-		size_t lens[2] = { strlen(CL_PRELUDE), source.size() };
-		const cl_uint src_count = 2;
-#endif
+		const char* src = source.c_str();
+		const size_t len = source.size();
 		cl_int err;
-		cl_program program = clCreateProgramWithSource(m_context, src_count, srcs, lens, &err);
+		cl_program program = clCreateProgramWithSource(m_context, 1, &src, &len, &err);
 		if (err != CL_SUCCESS) {
 			check_error(err, "creating program from source");
 			return nullptr;
 		}
 
-		std::string build_opts;
-		if (!include_dir.empty())
-			build_opts = "-I " + include_dir;
-		const char* opts = build_opts.empty() ? nullptr : build_opts.c_str();
-
-		err = clBuildProgram(program, 1, &m_device, opts, nullptr, nullptr);
+		err = clBuildProgram(program, 1, &m_device, nullptr, nullptr, nullptr);
 
 		/* Always surface the build log: some implementations succeed
 		   with warnings that silently drop kernel functions. */
@@ -517,57 +540,34 @@ public:
 		return true;
 	}
 
-	/* A cached binary is current only while newer than every .cl/.h in
-	   the program directory; includes are invisible to the binary. */
-	bool binary_cache_is_current(const std::string& bin_path)
+	/* A cached binary is current while newer than its source, which is
+	   self-contained — includes were resolved at translation. */
+	bool binary_cache_is_current(const std::string& bin_path, const std::string& src_path)
 	{
 		namespace fs = std::filesystem;
-		if (!fs::exists(bin_path)) return false;
-
 		std::error_code ec;
+		if (!fs::exists(bin_path, ec))
+			return false;
 		const fs::file_time_type bin_time = fs::last_write_time(bin_path, ec);
 		if (ec) return false;
-
-		for (fs::directory_iterator it(m_program_dir, ec), end; !ec && it != end; it.increment(ec)) {
-			const fs::path path = it->path();
-			const fs::path ext = path.extension();
-			if (ext != ".cl" && ext != ".h")
-				continue;
-			if (fs::last_write_time(path, ec) > bin_time)
-				return false;
-		}
-		return !ec;
+		const fs::file_time_type src_time = fs::last_write_time(src_path, ec);
+		return !ec && src_time <= bin_time;
 	}
 
-	/* Apple's OpenCL caches compiled programs keyed on the top-level
-	   source string only, so an include edit alone would reuse a stale
-	   program. A content hash over the directory makes the driver's
-	   cache key follow content. */
-	uint64_t program_dir_content_hash()
+	/* the profile zone parameter is injected at translation, so the
+	   source text decides (matches the Metal backend) */
+	void note_injected(const std::string& name, const std::string& source)
 	{
-		namespace fs = std::filesystem;
-		std::vector<std::string> paths;
-		std::error_code ec;
-		for (fs::directory_iterator it(m_program_dir, ec), end; !ec && it != end; it.increment(ec)) {
-			const fs::path ext = it->path().extension();
-			if (ext == ".cl" || ext == ".h")
-				paths.push_back(it->path().string());
-		}
-		std::sort(paths.begin(), paths.end());
-
-		uint64_t hash = 1469598103934665603ull;
-		for (const std::string& path : paths) {
-			const std::string content = read_file_string(path);
-			for (const char byte : content) {
-				hash ^= (unsigned char)byte;
-				hash *= 1099511628211ull;
-			}
-		}
-		return hash;
+#ifdef HUSK_PROFILE
+		if (source.find("__husk_prof") == std::string::npos)
+			m_uninjected_programs.insert(name);
+#else
+		(void)name; (void)source;
+#endif
 	}
 
 	/* Load <name> from the program directory: cached binary if current,
-	   else compile the source and refresh the cache. */
+	   else compile the translated source and refresh the cache. */
 	bool load_program_from_directory(const std::string& name)
 	{
 		if (m_program_dir.empty()) {
@@ -584,7 +584,14 @@ public:
 #endif
 		const std::string src_path = m_program_dir + "/" + name + ".cl";
 
-		if (binary_cache_is_current(bin_path)) {
+		const std::string source = read_file_string(src_path);
+		if (source.empty()) {
+			HUSK_ERROR("failed to read program source: %s", src_path.c_str());
+			return false;
+		}
+		note_injected(name, source);
+
+		if (binary_cache_is_current(bin_path, src_path)) {
 			cl_program program = load_program_binary(bin_path);
 			if (program) {
 				m_programs[name] = program;
@@ -593,16 +600,7 @@ public:
 			}
 		}
 
-		std::string source = read_file_string(src_path);
-		if (source.empty()) {
-			HUSK_ERROR("failed to read program source: %s", src_path.c_str());
-			return false;
-		}
-		char cache_key[64];
-		snprintf(cache_key, sizeof(cache_key), "/* husk_cache_key %016llx */\n",
-			(unsigned long long)program_dir_content_hash());
-		source.insert(0, cache_key);
-		cl_program program = build_source(source, m_program_dir);
+		cl_program program = build_source(source);
 		if (!program) return false;
 
 		m_programs[name] = program;
@@ -672,8 +670,11 @@ public:
 			if (program)
 				m_uninjected_programs.insert(desc.name);
 		}
-		if (!program && desc.opencl)
-			program = build_source(desc.opencl, "");
+		if (!program && desc.opencl) {
+			program = build_source(desc.opencl);
+			if (program)
+				note_injected(desc.name, desc.opencl);
+		}
 		if (!program) {
 			HUSK_ERROR("ensure_program: no usable representation for '%s'", desc.name);
 			return false;
@@ -843,8 +844,9 @@ public:
 
 	bool compile_program(const char* name, const char* source) override
 	{
-		cl_program program = build_source(source, "");
+		cl_program program = build_source(source);
 		if (!program) return false;
+		note_injected(name, source);
 		install_program(name, program);
 		return true;
 	}
@@ -1027,12 +1029,18 @@ public:
 #else
 		if (!m_zone_counters || count <= 0) return false;
 		const int n = count < PROF_ZONE_COUNT ? count : PROF_ZONE_COUNT;
-		cl_int err = clEnqueueReadBuffer(m_queue, m_zone_counters, CL_TRUE,
-			0, (size_t)n * sizeof(unsigned), out, 0, nullptr, nullptr);
+		cl_event read_done = nullptr;
+		cl_int err = clEnqueueReadBuffer(m_queue, m_zone_counters, CL_FALSE,
+			0, (size_t)n * sizeof(unsigned), out, 0, nullptr, &read_done);
 		if (err != CL_SUCCESS) {
 			check_error(err, "drain_profile_counters");
 			return false;
 		}
+		clFlush(m_queue);
+		const bool read_ok = wait_event_bounded(read_done, "drain_profile_counters");
+		clReleaseEvent(read_done);
+		if (!read_ok)
+			return false;
 		const unsigned pattern = 0;
 		cl_event fill_done = nullptr;
 		err = clEnqueueFillBuffer(m_queue, m_zone_counters, &pattern,
@@ -1144,7 +1152,7 @@ public:
 	{
 		cl_command_queue queue = resolve_stream(stream, "finish_stream");
 		if (!queue) return;
-		check_error(clFinish(queue), "finish_stream");
+		finish_queue_bounded(queue, "finish_stream");
 		if (queue == m_queue)
 			drain_retired();
 	}
@@ -1164,11 +1172,19 @@ public:
 	{
 		const Buffer handle = create_buffer(size, flags);
 		if (!handle) return {};
+		cl_event evt = nullptr;
 		cl_int err = clEnqueueWriteBuffer(
 			m_transfer_queue, resolve_mem(handle, "write_buffer"),
-			CL_TRUE, 0, size, data, 0, nullptr, nullptr);
+			CL_FALSE, 0, size, data, 0, nullptr, &evt);
 		if (err != CL_SUCCESS) {
 			check_error(err, "write_buffer");
+			release_buffer(handle);
+			return {};
+		}
+		clFlush(m_transfer_queue);
+		const bool ok = wait_event_bounded(evt, "write_buffer");
+		clReleaseEvent(evt);
+		if (!ok) {
 			release_buffer(handle);
 			return {};
 		}
@@ -1179,22 +1195,33 @@ public:
 	{
 		cl_mem clmem = resolve_mem(mem, "read_buffer");
 		if (!clmem) return;
+		cl_event evt = nullptr;
 		cl_int err = clEnqueueReadBuffer(
-			m_queue, clmem, CL_TRUE, 0, size, data, 0, nullptr, nullptr);
-		check_error(err, "read_buffer");
+			m_queue, clmem, CL_FALSE, 0, size, data, 0, nullptr, &evt);
+		if (err != CL_SUCCESS) {
+			check_error(err, "read_buffer");
+			return;
+		}
+		clFlush(m_queue);
+		wait_event_bounded(evt, "read_buffer");
+		clReleaseEvent(evt);
 	}
 
 	bool update_buffer(Buffer mem, const void* data, size_t size, size_t offset) override
 	{
 		cl_mem clmem = resolve_mem(mem, "update_buffer");
 		if (!clmem) return false;
+		cl_event evt = nullptr;
 		cl_int err = clEnqueueWriteBuffer(
-			m_transfer_queue, clmem, CL_TRUE, offset, size, data, 0, nullptr, nullptr);
+			m_transfer_queue, clmem, CL_FALSE, offset, size, data, 0, nullptr, &evt);
 		if (err != CL_SUCCESS) {
 			check_error(err, "update_buffer");
 			return false;
 		}
-		return true;
+		clFlush(m_transfer_queue);
+		const bool ok = wait_event_bounded(evt, "update_buffer");
+		clReleaseEvent(evt);
+		return ok;
 	}
 
 	bool update_buffer_async(Buffer mem, const void* data, size_t size, size_t offset) override
@@ -1290,11 +1317,11 @@ public:
 	void finish() override
 	{
 		if (!m_queue) return;
-		check_error(clFinish(m_transfer_queue), "finish transfers");
+		finish_queue_bounded(m_transfer_queue, "finish transfers");
 		for (const StreamRecord& stream : m_streams)
 			if (stream.queue)
-				check_error(clFinish(stream.queue), "finish stream");
-		check_error(clFinish(m_queue), "finish");
+				finish_queue_bounded(stream.queue, "finish stream");
+		finish_queue_bounded(m_queue, "finish");
 		drain_retired();
 	}
 

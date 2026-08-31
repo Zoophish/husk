@@ -78,7 +78,8 @@ struct ProgramDesc {
 	const char* name = nullptr;
 	const char* opencl = nullptr;  /* OpenCL C, includes resolved */
 	const char* msl = nullptr;     /* Metal Shading Language, self-contained */
-	const void* il = nullptr;      /* backend binary (SPIR-V, metallib) */
+	const char* cuda = nullptr;    /* CUDA C++, self-contained */
+	const void* il = nullptr;      /* backend binary (SPIR-V, metallib, PTX) */
 	size_t il_size = 0;
 };
 
@@ -94,7 +95,7 @@ struct ProgramTable {
 /* ---- Devices ---- */
 
 enum class DeviceType { GPU, CPU, OTHER };
-enum class Api { OPENCL, METAL };
+enum class Api { OPENCL, METAL, CUDA };
 
 struct DeviceInfo {
 	char name[256] = {};
@@ -107,7 +108,7 @@ struct DeviceInfo {
 	size_t max_work_group_size = 0;
 	unsigned compute_units = 0;
 	bool can_compile_source = false;
-	bool supports_il = false;  /* accepts SPIR-V via load_program_il */
+	bool supports_il = false;  /* accepts a binary via load_program_il */
 	bool unified_memory = false;
 	/* Backend identity: index into the owning Runtime's enumeration. */
 	int enum_index = -1;
@@ -164,7 +165,7 @@ public:
 	   Requires DeviceInfo::can_compile_source. */
 	bool compile_program(const char* name, const char* source);
 
-	/* Build a program from a SPIR-V binary.
+	/* Build a program from a backend binary (SPIR-V, metallib, PTX).
 	   Requires DeviceInfo::supports_il. */
 	bool load_program_il(const char* name, const void* bytes, size_t size);
 

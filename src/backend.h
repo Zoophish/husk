@@ -72,8 +72,7 @@ public:
 	virtual void finish_transfers() = 0;
 };
 
-/* Per backend: enumerate appends devices with backend-local
-   enum_index values; create takes that local index. */
+
 #ifdef HUSK_HAVE_OPENCL
 void opencl_enumerate(std::vector<DeviceInfo>& infos);
 BackendDevice* opencl_create_device(int index);
@@ -81,6 +80,10 @@ BackendDevice* opencl_create_device(int index);
 #ifdef HUSK_HAVE_METAL
 void metal_enumerate(std::vector<DeviceInfo>& infos);
 BackendDevice* metal_create_device(int index);
+#endif
+#ifdef HUSK_HAVE_CUDA
+void cuda_enumerate(std::vector<DeviceInfo>& infos);
+BackendDevice* cuda_create_device(int index);
 #endif
 
 } /* namespace husk */

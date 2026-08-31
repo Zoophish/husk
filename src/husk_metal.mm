@@ -247,8 +247,6 @@ public:
 
 	/* ---- Program loading ---- */
 
-	/* Compiles Metal Shading Language as given; translation from the
-	   kernel dialect happens at build time (tools/kernel_tool). */
 	id<MTLLibrary> build_source(const std::string& source)
 	{
 		@autoreleasepool {
@@ -629,13 +627,6 @@ public:
 		id<MTLComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
 		[encoder setComputePipelineState:record->pipeline];
 
-		/* Buffer arguments take consecutive bindings in argument order.
-		   By-value arguments pack into one struct bound after them,
-		   mirroring the entry rewrite in the shared dialect (see
-		   kernel_dialect.h): members in argument order, each at its
-		   staged host alignment, matching MSL struct layout as long as
-		   the host type mirrors the device type. The global work offset
-		   trails as a uint3. */
 		unsigned slot = 0;
 		std::vector<unsigned char> value_args;
 		for (const StagedArg& arg : record->args) {

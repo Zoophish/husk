@@ -36,7 +36,8 @@ static husk_device_info to_c(const husk::DeviceInfo& in)
 	memcpy(out.name, in.name, sizeof(out.name));
 	memcpy(out.vendor, in.vendor, sizeof(out.vendor));
 	memcpy(out.version, in.version, sizeof(out.version));
-	out.api = in.api == husk::Api::METAL ? HUSK_API_METAL : HUSK_API_OPENCL;
+	out.api = in.api == husk::Api::METAL ? HUSK_API_METAL :
+	          in.api == husk::Api::CUDA ? HUSK_API_CUDA : HUSK_API_OPENCL;
 	out.type = in.type == husk::DeviceType::GPU ? HUSK_DEVICE_GPU :
 	           in.type == husk::DeviceType::CPU ? HUSK_DEVICE_CPU : HUSK_DEVICE_OTHER;
 	out.global_mem_bytes = in.global_mem_bytes;

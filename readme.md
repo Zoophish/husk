@@ -4,9 +4,9 @@ A cross-platform build and runtime framework for compute kernels.
 
 ## Features
 
-- OpenCL 1.2, Metal, and Vulkan (WIP) backends
+- OpenCL 1.2, Metal, CUDA, and Vulkan (WIP) backends
 - Runtime backend switching
-- C style kernel dialect
+- Single-source kernels in portable OpenCL C
 - Program pre-compilation and hot reload
 - Profiling
 - C++17 and C99 API

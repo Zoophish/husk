@@ -20,22 +20,25 @@ option(HUSK_BUILD_TESTS "Build husk tests" ${HUSK_TESTS_DEFAULT})
 
 option(HUSK_BACKEND_OPENCL "Build the OpenCL backend" ON)
 option(HUSK_BACKEND_METAL "Build the Metal backend (macOS)" OFF)
-if(NOT HUSK_BACKEND_OPENCL AND NOT HUSK_BACKEND_METAL)
+option(HUSK_BACKEND_CUDA "Build the CUDA backend" OFF)
+
+if(NOT HUSK_BACKEND_OPENCL AND NOT HUSK_BACKEND_METAL AND NOT HUSK_BACKEND_CUDA)
     message(FATAL_ERROR "husk: no backend enabled")
 endif()
 if(HUSK_BACKEND_METAL AND NOT APPLE)
     message(FATAL_ERROR "husk: the metal backend requires macOS")
 endif()
 
-# Offline compilers for precompiled program representations. Off by
-# default; the Vulkan backend will require clspv when it lands.
+# Offline compilers for precompiled program representations
 option(HUSK_TOOLCHAIN_CLSPV "Provide clspv (OpenCL C -> Vulkan SPIR-V), building it if absent" OFF)
 if(HUSK_TOOLCHAIN_CLSPV)
     husk_toolchain_clspv()
 endif()
 
-# build-time kernel tool: include resolution, dialect translation, embedding
+# build-time kernel tool: include resolution, per-backend translation, embedding
 add_executable(husk_kernel_tool tools/kernel_tool.cpp)
+target_compile_definitions(husk_kernel_tool PRIVATE
+    HUSK_TOOL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tools")
 
 add_library(husk STATIC src/husk_api.cpp src/husk_c.cpp)
 if(HUSK_PROFILE)
@@ -54,6 +57,23 @@ if(HUSK_BACKEND_METAL)
     set_source_files_properties(src/husk_metal.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
     target_link_libraries(husk PUBLIC "-framework Metal" "-framework Foundation")
 endif()
+if(HUSK_BACKEND_CUDA)
+    target_sources(husk PRIVATE src/husk_cuda.cpp)
+    target_compile_definitions(husk PRIVATE HUSK_HAVE_CUDA)
+    if(HUSK_EMBED_PROGRAMS)
+        target_compile_definitions(husk PRIVATE HUSK_CUDA_NVRTC)
+    endif()
+    set(HUSK_CUDA_ARCH "" CACHE STRING
+        "PTX target for runtime compilation, e.g. 52 (empty: each device's own)")
+    if(HUSK_CUDA_ARCH)
+        target_compile_definitions(husk PRIVATE HUSK_CUDA_ARCH="${HUSK_CUDA_ARCH}")
+    endif()
+    set(HUSK_CUDA_NVRTC_LIB "" CACHE STRING
+        "NVRTC library to load, e.g. libnvrtc.so.12 (empty: search common names)")
+    if(HUSK_CUDA_NVRTC_LIB)
+        target_compile_definitions(husk PRIVATE HUSK_CUDA_NVRTC_LIB="${HUSK_CUDA_NVRTC_LIB}")
+    endif()
+endif()
 if(UNIX AND NOT APPLE)
     target_link_libraries(husk PRIVATE ${CMAKE_DL_LIBS})  # dladdr for module-relative program dirs
 endif()
@@ -64,23 +84,14 @@ set_target_properties(husk PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(HUSK_BUILD_TESTS)
     enable_testing()
 
-    # tests load kernels from a copy so .bin caches stay out of the source tree
-    set(HUSK_TEST_KERNEL_DIR ${CMAKE_BINARY_DIR}/test_kernels)
-    file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/ DESTINATION ${HUSK_TEST_KERNEL_DIR})
+    husk_add_program(vec_ops
+        SOURCE tests/kernels/vec_ops.cl
+        INCLUDE_DIRS tests/kernels)
 
-    if(HUSK_BACKEND_METAL)
-        # the Metal directory loader reads self-contained .metal translations
-        add_custom_command(
-            OUTPUT "${HUSK_TEST_KERNEL_DIR}/vec_ops.metal"
-            COMMAND husk_kernel_tool "${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/vec_ops.cl"
-                -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels"
-                --lang msl --text ${HUSK_KERNEL_TOOL_PROFILE_ARG}
-                -o "${HUSK_TEST_KERNEL_DIR}/vec_ops.metal"
-            DEPENDS tests/kernels/vec_ops.cl tests/kernels/vec_ops_common.h husk_kernel_tool
-            VERBATIM)
-        add_custom_target(husk_test_metal_kernels ALL
-            DEPENDS "${HUSK_TEST_KERNEL_DIR}/vec_ops.metal")
-    endif()
+    # directory loaders read per-backend translations; .bin caches land
+    # in the build tree, not the source tree
+    set(HUSK_TEST_KERNEL_DIR ${CMAKE_BINARY_DIR}/test_kernels)
+    husk_stage_programs(${HUSK_TEST_KERNEL_DIR} TARGET husk_test_kernels)
 
     enable_language(C)
     add_executable(husk_c_api_test tests/c_api_test.c)
@@ -93,9 +104,6 @@ if(HUSK_BUILD_TESTS)
         HUSK_TEST_KERNEL_DIR="${HUSK_TEST_KERNEL_DIR}")
     add_test(NAME runtime COMMAND husk_runtime_test)
 
-    husk_add_program(vec_ops
-        SOURCE tests/kernels/vec_ops.cl
-        INCLUDE_DIRS tests/kernels)
     add_executable(husk_embedded_test tests/embedded_test.cpp)
     husk_embed_programs(husk_embedded_test)
     target_link_libraries(husk_embedded_test PRIVATE husk)

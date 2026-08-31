@@ -51,7 +51,8 @@ typedef enum {
 
 typedef enum {
 	HUSK_API_OPENCL,
-	HUSK_API_METAL
+	HUSK_API_METAL,
+	HUSK_API_CUDA
 } husk_api;
 
 typedef struct husk_device_info {
@@ -65,7 +66,7 @@ typedef struct husk_device_info {
 	size_t max_work_group_size;
 	unsigned compute_units;
 	bool can_compile_source;
-	bool supports_il;         /* accepts SPIR-V via husk_load_program_il */
+	bool supports_il;         /* accepts a binary via husk_load_program_il */
 	bool unified_memory;
 	/* Backend identity: index into the owning runtime's enumeration. */
 	int enum_index;
@@ -102,7 +103,7 @@ void husk_set_program_directory(husk_device* device, const char* path);
    Requires husk_device_info.can_compile_source. */
 bool husk_compile_program(husk_device* device, const char* name, const char* source);
 
-/* Build a program from a SPIR-V binary.
+/* Build a program from a backend binary (SPIR-V, metallib, PTX).
    Requires husk_device_info.supports_il. */
 bool husk_load_program_il(husk_device* device, const char* name,
                           const void* bytes, size_t size);

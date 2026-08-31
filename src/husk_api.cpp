@@ -118,6 +118,9 @@ Runtime::Runtime() : imp(new Imp())
 #ifdef HUSK_HAVE_METAL
 	imp->add_backend(metal_enumerate, metal_create_device);
 #endif
+#ifdef HUSK_HAVE_CUDA
+	imp->add_backend(cuda_enumerate, cuda_create_device);
+#endif
 	if (imp->infos.empty())
 		log_error("no compute devices available");
 }

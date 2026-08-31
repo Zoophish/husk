@@ -30,9 +30,13 @@ set(HUSK_PROGRAM_DIRECTORY "" CACHE STRING
 # enable embedded sources
 option(HUSK_EMBED_PROGRAMS "Embed declared kernel programs in the target" ON)
 
-set(HUSK_KERNEL_TOOL_PROFILE_ARG "")
+# Cached so the generation functions resolve these from any calling
+# scope (husk is usually an add_subdirectory of the consumer).
+set(HUSK_TOOLS_DIR "${CMAKE_CURRENT_LIST_DIR}/../tools" CACHE INTERNAL "")
 if(HUSK_PROFILE)
-	set(HUSK_KERNEL_TOOL_PROFILE_ARG --profile)
+	set(HUSK_KERNEL_TOOL_PROFILE_ARG --profile CACHE INTERNAL "")
+else()
+	set(HUSK_KERNEL_TOOL_PROFILE_ARG "" CACHE INTERNAL "")
 endif()
 
 function(husk_add_program name)
@@ -74,14 +78,12 @@ function(husk_add_programs)
 	endif()
 endfunction()
 
-# husk_stage_programs(<dir> TARGET <name> [HEADERS <file>...]
-#                     [OUTPUTS <var>])
-#     Copies every .cl of the declared programs' include directories,
-#     plus the listed headers, into <dir> for directory loading.
-#     Building <name> refreshes the copies of anything edited;
-#     OUTPUTS receives the staged paths.
+# husk_stage_programs(<dir> TARGET <name> [OUTPUTS <var>])
+#     Translates every declared program for each enabled backend into
+#     <dir> for directory loading. Building <name> refreshes the
+#     translations of anything edited; OUTPUTS receives the paths.
 function(husk_stage_programs dir)
-	cmake_parse_arguments(ARG "" "TARGET;OUTPUTS" "HEADERS" ${ARGN})
+	cmake_parse_arguments(ARG "" "TARGET;OUTPUTS" "" ${ARGN})
 	if(NOT ARG_TARGET)
 		message(FATAL_ERROR "husk_stage_programs: TARGET is required")
 	endif()
@@ -91,40 +93,45 @@ function(husk_stage_programs dir)
 	endif()
 	list(REMOVE_DUPLICATES programs)
 
-	set(files "")
+	set(langs "")
+	if(HUSK_BACKEND_OPENCL)
+		list(APPEND langs "opencl.cl")
+	endif()
+	if(HUSK_BACKEND_METAL)
+		list(APPEND langs "msl.metal")
+	endif()
+	if(HUSK_BACKEND_CUDA)
+		list(APPEND langs "cuda.cu")
+	endif()
+
+	set(outputs "")
 	foreach(name ${programs})
 		get_property(source GLOBAL PROPERTY HUSK_PROGRAM_${name}_SOURCE)
 		get_property(include_dirs GLOBAL PROPERTY HUSK_PROGRAM_${name}_INCLUDE_DIRS)
-		list(APPEND files "${source}")
+		set(include_args "")
+		set(deps "${source}")
 		foreach(inc ${include_dirs})
-			file(GLOB inc_sources CONFIGURE_DEPENDS "${inc}/*.cl")
-			list(APPEND files ${inc_sources})
+			list(APPEND include_args -I "${inc}")
+			file(GLOB_RECURSE dir_files CONFIGURE_DEPENDS "${inc}/*.h" "${inc}/*.cl")
+			list(APPEND deps ${dir_files})
 		endforeach()
-	endforeach()
-	foreach(header ${ARG_HEADERS})
-		get_filename_component(header "${header}" ABSOLUTE)
-		list(APPEND files "${header}")
-	endforeach()
-	list(REMOVE_DUPLICATES files)
 
-	set(outputs "")
-	set(basenames "")
-	foreach(file ${files})
-		get_filename_component(fname "${file}" NAME)
-		if(fname IN_LIST basenames)
-			message(FATAL_ERROR
-				"husk_stage_programs: duplicate staged name '${fname}'")
-		endif()
-		list(APPEND basenames "${fname}")
-		set(out "${dir}/${fname}")
-		add_custom_command(
-			OUTPUT "${out}"
-			COMMAND ${CMAKE_COMMAND} -E make_directory "${dir}"
-			COMMAND ${CMAKE_COMMAND} -E copy "${file}" "${out}"
-			DEPENDS "${file}"
-			COMMENT "Staging ${fname}"
-			VERBATIM)
-		list(APPEND outputs "${out}")
+		foreach(lang_ext ${langs})
+			string(REPLACE "." ";" lang_ext_pair "${lang_ext}")
+			list(GET lang_ext_pair 0 lang)
+			list(GET lang_ext_pair 1 ext)
+			set(out "${dir}/${name}.${ext}")
+			add_custom_command(
+				OUTPUT "${out}"
+				COMMAND ${CMAKE_COMMAND} -E make_directory "${dir}"
+				COMMAND husk_kernel_tool "${source}" ${include_args}
+					--lang ${lang} --text ${HUSK_KERNEL_TOOL_PROFILE_ARG}
+					-o "${out}"
+				DEPENDS ${deps} "${HUSK_TOOLS_DIR}/${lang}_compat.h" husk_kernel_tool
+				COMMENT "Translating ${name}.${ext}"
+				VERBATIM)
+			list(APPEND outputs "${out}")
+		endforeach()
 	endforeach()
 	add_custom_target(${ARG_TARGET} ALL DEPENDS ${outputs})
 	if(ARG_OUTPUTS)
@@ -170,8 +177,8 @@ function(husk_embed_programs target)
 			add_custom_command(
 				OUTPUT "${inl}"
 				COMMAND husk_kernel_tool "${source}" ${include_args}
-					--lang opencl --name ${name}_opencl -o "${inl}"
-				DEPENDS ${deps} husk_kernel_tool
+					--lang opencl --name ${name}_opencl ${HUSK_KERNEL_TOOL_PROFILE_ARG} -o "${inl}"
+				DEPENDS ${deps} "${HUSK_TOOLS_DIR}/opencl_compat.h" husk_kernel_tool
 				COMMENT "Embedding kernel program ${name} (opencl)"
 				VERBATIM)
 			list(APPEND inl_files "${inl}")
@@ -184,17 +191,31 @@ function(husk_embed_programs target)
 				OUTPUT "${inl}"
 				COMMAND husk_kernel_tool "${source}" ${include_args}
 					--lang msl --name ${name}_msl ${HUSK_KERNEL_TOOL_PROFILE_ARG} -o "${inl}"
-				DEPENDS ${deps} husk_kernel_tool
+				DEPENDS ${deps} "${HUSK_TOOLS_DIR}/msl_compat.h" husk_kernel_tool
 				COMMENT "Embedding kernel program ${name} (msl)"
 				VERBATIM)
 			list(APPEND inl_files "${inl}")
 			string(APPEND source_defs "#include \"${name}_msl.inl\"\n")
 			set(msl_field "(const char*)${name}_msl")
 		endif()
+		set(cuda_field "nullptr")
+		if(HUSK_EMBED_PROGRAMS AND HUSK_BACKEND_CUDA)
+			set(inl "${gen_dir}/${name}_cuda.inl")
+			add_custom_command(
+				OUTPUT "${inl}"
+				COMMAND husk_kernel_tool "${source}" ${include_args}
+					--lang cuda --name ${name}_cuda ${HUSK_KERNEL_TOOL_PROFILE_ARG} -o "${inl}"
+				DEPENDS ${deps} "${HUSK_TOOLS_DIR}/cuda_compat.h" husk_kernel_tool
+				COMMENT "Embedding kernel program ${name} (cuda)"
+				VERBATIM)
+			list(APPEND inl_files "${inl}")
+			string(APPEND source_defs "#include \"${name}_cuda.inl\"\n")
+			set(cuda_field "(const char*)${name}_cuda")
+		endif()
 
 		string(APPEND header_decls "extern const husk::ProgramDesc ${name};\n")
 		string(APPEND source_defs
-			"const husk::ProgramDesc ${name} = { \"${name}\", ${opencl_field}, ${msl_field}, nullptr, 0 };\n\n")
+			"const husk::ProgramDesc ${name} = { \"${name}\", ${opencl_field}, ${msl_field}, ${cuda_field}, nullptr, 0 };\n\n")
 		string(APPEND table_entries "\t&${name},\n")
 	endforeach()
 

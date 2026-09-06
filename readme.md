@@ -152,6 +152,20 @@ Conventions:
 
 </details>
 
+### Sparse buffers
+
+Husk supports virtual memory for device buffers. A sparse buffer
+reserves an address range without storage; storage is then committed
+to the range in chunks as data arrives and released once it is no
+longer required. The range keeps its address for its whole lifetime,
+so kernels treat it as an ordinary buffer regardless of which chunks
+are currently backed by physical memory.
+
+```cpp
+husk::Buffer pool = device->reserve_buffer(64ull << 30, husk::MemFlag::READ_WRITE);
+device->commit_buffer(pool, 0, device->info().sparse_chunk_bytes);
+```
+
 ## Programs
 
 A `Device` accepts programs four ways:

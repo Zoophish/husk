@@ -47,6 +47,7 @@ static husk_device_info to_c(const husk::DeviceInfo& in)
 	out.can_compile_source = in.can_compile_source;
 	out.supports_il = in.supports_il;
 	out.unified_memory = in.unified_memory;
+	out.sparse_chunk_bytes = in.sparse_chunk_bytes;
 	out.enum_index = in.enum_index;
 	return out;
 }
@@ -206,21 +207,21 @@ void husk_finish_stream(husk_device* device, husk_stream stream)
 
 /* ---- Buffers ---- */
 
+static husk::MemFlag to_cpp(husk_mem_flag flags)
+{
+	return flags == HUSK_MEM_READ_ONLY ? husk::MemFlag::READ_ONLY :
+	       flags == HUSK_MEM_WRITE_ONLY ? husk::MemFlag::WRITE_ONLY : husk::MemFlag::READ_WRITE;
+}
+
 husk_buffer husk_create_buffer(husk_device* device, size_t size, husk_mem_flag flags)
 {
-	const husk::MemFlag f =
-		flags == HUSK_MEM_READ_ONLY ? husk::MemFlag::READ_ONLY :
-		flags == HUSK_MEM_WRITE_ONLY ? husk::MemFlag::WRITE_ONLY : husk::MemFlag::READ_WRITE;
-	return { cpp(device)->create_buffer(size, f).id };
+	return { cpp(device)->create_buffer(size, to_cpp(flags)).id };
 }
 
 husk_buffer husk_write_buffer(husk_device* device, const void* data,
                               size_t size, husk_mem_flag flags)
 {
-	const husk::MemFlag f =
-		flags == HUSK_MEM_READ_ONLY ? husk::MemFlag::READ_ONLY :
-		flags == HUSK_MEM_WRITE_ONLY ? husk::MemFlag::WRITE_ONLY : husk::MemFlag::READ_WRITE;
-	return { cpp(device)->write_buffer(data, size, f).id };
+	return { cpp(device)->write_buffer(data, size, to_cpp(flags)).id };
 }
 
 void husk_read_buffer(husk_device* device, husk_buffer mem, void* data, size_t size)
@@ -259,6 +260,26 @@ void husk_release_buffer(husk_device* device, husk_buffer mem)
 size_t husk_total_allocated(const husk_device* device)
 {
 	return cpp(device)->total_allocated();
+}
+
+husk_buffer husk_reserve_buffer(husk_device* device, size_t size, husk_mem_flag flags)
+{
+	return { cpp(device)->reserve_buffer(size, to_cpp(flags)).id };
+}
+
+bool husk_commit_buffer(husk_device* device, husk_buffer mem, size_t offset, size_t size)
+{
+	return cpp(device)->commit_buffer(cpp(mem), offset, size);
+}
+
+bool husk_decommit_buffer(husk_device* device, husk_buffer mem, size_t offset, size_t size)
+{
+	return cpp(device)->decommit_buffer(cpp(mem), offset, size);
+}
+
+size_t husk_committed_bytes(husk_device* device, husk_buffer mem)
+{
+	return cpp(device)->committed_bytes(cpp(mem));
 }
 
 /* ---- Queue ---- */

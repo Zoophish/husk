@@ -68,6 +68,21 @@ std::string read_file_string(const std::string& path)
 	return ss.str();
 }
 
+bool file_is_current(const std::string& path, const std::string& relative_to)
+{
+	namespace fs = std::filesystem;
+	std::error_code ec;
+	if (!fs::exists(path, ec) || ec)
+		return false;
+	if (!fs::exists(relative_to, ec) || ec)
+		return true;
+	const fs::file_time_type time = fs::last_write_time(path, ec);
+	if (ec)
+		return false;
+	const fs::file_time_type base = fs::last_write_time(relative_to, ec);
+	return !ec && base <= time;
+}
+
 std::string module_directory()
 {
 #ifdef _WIN32
@@ -451,6 +466,26 @@ void Device::release_buffer(Buffer mem)
 size_t Device::total_allocated() const
 {
 	return imp->total_allocated();
+}
+
+Buffer Device::reserve_buffer(size_t size, MemFlag flags)
+{
+	return imp->reserve_buffer(size, flags);
+}
+
+bool Device::commit_buffer(Buffer mem, size_t offset, size_t size)
+{
+	return imp->commit_buffer(mem, offset, size);
+}
+
+bool Device::decommit_buffer(Buffer mem, size_t offset, size_t size)
+{
+	return imp->decommit_buffer(mem, offset, size);
+}
+
+size_t Device::committed_bytes(Buffer mem)
+{
+	return imp->committed_bytes(mem);
 }
 
 void Device::flush()

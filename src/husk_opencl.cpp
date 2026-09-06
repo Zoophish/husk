@@ -18,6 +18,7 @@
 #include <thread>
 #include <unordered_set>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -169,6 +170,11 @@ static char* read_file(const char* path, size_t* length_out)
 	return buffer;
 }
 
+/* Sparse buffers are emulated: a cl_mem covers a prefix of the
+   reservation, grows geometrically by copy and shrinks once the
+   committed tail falls below half of it. */
+static constexpr size_t SPARSE_CHUNK_BYTES = 2u << 20;
+
 static cl_mem_flags to_cl_mem_flags(MemFlag flags)
 {
 	switch (flags) {
@@ -250,6 +256,7 @@ static EnumeratedDevices& enumerated()
 				flag = CL_FALSE;
 				clGetDeviceInfo(device, CL_DEVICE_HOST_UNIFIED_MEMORY, sizeof(flag), &flag, nullptr);
 				info.unified_memory = flag == CL_TRUE;
+				info.sparse_chunk_bytes = SPARSE_CHUNK_BYTES;
 
 				found.infos.push_back(info);
 				found.ids.emplace_back(platform, device);
@@ -272,10 +279,54 @@ void opencl_enumerate(std::vector<DeviceInfo>& infos)
 
 namespace {
 
+/* Commit state of a sparse buffer. */
+struct SparseMap {
+	size_t reserved;
+	std::vector<uint8_t> committed;
+
+	explicit SparseMap(size_t reserved_bytes)
+		: reserved(reserved_bytes),
+		  committed((reserved_bytes + SPARSE_CHUNK_BYTES - 1) / SPARSE_CHUNK_BYTES, 0) {}
+
+	size_t bytes(size_t i) const
+	{
+		const size_t start = i * SPARSE_CHUNK_BYTES;
+		return reserved - start < SPARSE_CHUNK_BYTES ? reserved - start : SPARSE_CHUNK_BYTES;
+	}
+
+	size_t committed_bytes() const
+	{
+		size_t total = 0;
+		for (size_t i = 0; i < committed.size(); ++i)
+			if (committed[i]) total += bytes(i);
+		return total;
+	}
+
+	size_t committed_end() const
+	{
+		size_t n = committed.size();
+		while (n > 0 && !committed[n - 1]) n--;
+		const size_t end = n * SPARSE_CHUNK_BYTES;
+		return end < reserved ? end : reserved;
+	}
+
+	/* Chunk indices covering [offset, offset + size); false outside the reservation. */
+	bool range(size_t offset, size_t size, size_t* first, size_t* end) const
+	{
+		if (size == 0 || offset > reserved || size > reserved - offset)
+			return false;
+		*first = offset / SPARSE_CHUNK_BYTES;
+		*end = (offset + size + SPARSE_CHUNK_BYTES - 1) / SPARSE_CHUNK_BYTES;
+		return true;
+	}
+};
+
 struct DeviceMemRecord {
 	cl_mem clmem;
-	size_t size;
+	size_t size;           /* storage bytes */
 	uint32_t generation;
+	cl_mem_flags flags;
+	std::unique_ptr<SparseMap> sparse;  /* null for ordinary buffers */
 };
 
 struct StreamRecord {
@@ -540,20 +591,6 @@ public:
 		return true;
 	}
 
-	/* A cached binary is current while newer than its source, which is
-	   self-contained — includes were resolved at translation. */
-	bool binary_cache_is_current(const std::string& bin_path, const std::string& src_path)
-	{
-		namespace fs = std::filesystem;
-		std::error_code ec;
-		if (!fs::exists(bin_path, ec))
-			return false;
-		const fs::file_time_type bin_time = fs::last_write_time(bin_path, ec);
-		if (ec) return false;
-		const fs::file_time_type src_time = fs::last_write_time(src_path, ec);
-		return !ec && src_time <= bin_time;
-	}
-
 	/* the profile zone parameter is injected at translation, so the
 	   source text decides (matches the Metal backend) */
 	void note_injected(const std::string& name, const std::string& source)
@@ -591,7 +628,7 @@ public:
 		}
 		note_injected(name, source);
 
-		if (binary_cache_is_current(bin_path, src_path)) {
+		if (file_is_current(bin_path, src_path)) {
 			cl_program program = load_program_binary(bin_path);
 			if (program) {
 				m_programs[name] = program;
@@ -757,7 +794,7 @@ public:
 
 	/* ---- Buffers ---- */
 
-	Buffer store_mem(cl_mem clmem, size_t size)
+	Buffer store_mem(cl_mem clmem, size_t size, cl_mem_flags flags)
 	{
 		uint32_t slot;
 		if (!m_free_mem_slots.empty()) {
@@ -766,11 +803,23 @@ public:
 			m_mems[slot].clmem = clmem;
 			m_mems[slot].size = size;
 		} else {
-			m_mems.push_back(DeviceMemRecord{ clmem, size, 0 });
+			m_mems.push_back(DeviceMemRecord{ clmem, size, 0, 0, nullptr });
 			slot = (uint32_t)m_mems.size() - 1;
 		}
+		m_mems[slot].flags = flags;
+		m_mems[slot].sparse.reset();
 		m_total_allocated += size;
 		return { ((uint64_t)m_mems[slot].generation << 32) | (uint64_t)(slot + 1) };
+	}
+
+	void retire_mem(cl_mem clmem)
+	{
+#if HUSK_DEFERRED_BUFFER_RELEASE
+		std::lock_guard<std::mutex> lock(m_retired_mutex);
+		m_retired_mems.push_back(clmem);
+#else
+		clReleaseMemObject(clmem);
+#endif
 	}
 
 	DeviceMemRecord* resolve_mem_record(Buffer handle, const char* operation)
@@ -1165,7 +1214,110 @@ public:
 			check_error(err, "create_buffer");
 			return {};
 		}
-		return store_mem(clmem, size);
+		return store_mem(clmem, size, to_cl_mem_flags(flags));
+	}
+
+	/* ---- Sparse buffers (emulated) ---- */
+
+	static size_t round_up_chunk(size_t bytes)
+	{
+		return (bytes + SPARSE_CHUNK_BYTES - 1) / SPARSE_CHUNK_BYTES * SPARSE_CHUNK_BYTES;
+	}
+
+	/* Move the record to new_size bytes of storage, keeping the common
+	   prefix; the old cl_mem retires at the next idle point. */
+	bool resize_storage(DeviceMemRecord& record, size_t new_size)
+	{
+		cl_int err;
+		cl_mem fresh = clCreateBuffer(m_context, record.flags, new_size, nullptr, &err);
+		if (err != CL_SUCCESS) {
+			check_error(err, "sparse resize");
+			return false;
+		}
+		const size_t keep = record.size < new_size ? record.size : new_size;
+		if (keep > 0) {
+			err = clEnqueueCopyBuffer(
+				m_transfer_queue, record.clmem, fresh, 0, 0, keep, 0, nullptr, nullptr);
+			if (err != CL_SUCCESS) {
+				check_error(err, "sparse resize");
+				clReleaseMemObject(fresh);
+				return false;
+			}
+		}
+		retire_mem(record.clmem);
+		m_total_allocated = m_total_allocated - record.size + new_size;
+		record.clmem = fresh;
+		record.size = new_size;
+		return true;
+	}
+
+	/* Sparse record and the chunk range of [offset, offset + size). */
+	DeviceMemRecord* resolve_sparse(Buffer mem, size_t offset, size_t size,
+	                                size_t* first, size_t* end, const char* operation)
+	{
+		DeviceMemRecord* record = resolve_mem_record(mem, operation);
+		if (!record) return nullptr;
+		if (!record->sparse) {
+			HUSK_ERROR("%s: buffer is not sparse", operation);
+			return nullptr;
+		}
+		if (!record->sparse->range(offset, size, first, end)) {
+			HUSK_ERROR("%s: range [%zu, +%zu) outside the reservation", operation, offset, size);
+			return nullptr;
+		}
+		return record;
+	}
+
+	Buffer reserve_buffer(size_t size, MemFlag flags) override
+	{
+		if (size == 0) return {};
+		const Buffer handle = create_buffer(SPARSE_CHUNK_BYTES < size ? SPARSE_CHUNK_BYTES : size, flags);
+		if (handle)
+			m_mems[(uint32_t)(handle.id & 0xffffffffu) - 1].sparse.reset(new SparseMap(size));
+		return handle;
+	}
+
+	bool commit_buffer(Buffer mem, size_t offset, size_t size) override
+	{
+		size_t first, end;
+		DeviceMemRecord* record = resolve_sparse(mem, offset, size, &first, &end, "commit_buffer");
+		if (!record) return false;
+		SparseMap& map = *record->sparse;
+		size_t needed = end * SPARSE_CHUNK_BYTES;
+		if (needed > map.reserved)
+			needed = map.reserved;
+		if (needed > record->size) {
+			size_t grown = round_up_chunk(record->size + record->size / 2);
+			if (grown < needed) grown = needed;
+			if (grown > map.reserved) grown = map.reserved;
+			if (!resize_storage(*record, grown))
+				return false;
+		}
+		for (size_t i = first; i < end; ++i)
+			map.committed[i] = 1;
+		return true;
+	}
+
+	bool decommit_buffer(Buffer mem, size_t offset, size_t size) override
+	{
+		size_t first, end;
+		DeviceMemRecord* record = resolve_sparse(mem, offset, size, &first, &end, "decommit_buffer");
+		if (!record) return false;
+		SparseMap& map = *record->sparse;
+		for (size_t i = first; i < end; ++i)
+			map.committed[i] = 0;
+		size_t wanted = map.committed_end();
+		if (wanted < SPARSE_CHUNK_BYTES) wanted = SPARSE_CHUNK_BYTES;
+		if (wanted > map.reserved) wanted = map.reserved;
+		if (wanted < record->size / 2)
+			return resize_storage(*record, wanted);
+		return true;
+	}
+
+	size_t committed_bytes(Buffer mem) override
+	{
+		DeviceMemRecord* record = resolve_mem_record(mem, "committed_bytes");
+		return record && record->sparse ? record->sparse->committed_bytes() : 0;
 	}
 
 	Buffer write_buffer(const void* data, size_t size, MemFlag flags) override
@@ -1276,17 +1428,11 @@ public:
 		if (!mem) return;
 		DeviceMemRecord* record = resolve_mem_record(mem, "release_buffer");
 		if (!record) return;
-#if HUSK_DEFERRED_BUFFER_RELEASE
-		{
-			std::lock_guard<std::mutex> lock(m_retired_mutex);
-			m_retired_mems.push_back(record->clmem);
-		}
-#else
-		clReleaseMemObject(record->clmem);
-#endif
+		retire_mem(record->clmem);
 		m_total_allocated -= record->size;
 		record->clmem = nullptr;
 		record->size = 0;
+		record->sparse.reset();
 		record->generation++;
 		m_free_mem_slots.push_back((uint32_t)(mem.id & 0xffffffffu) - 1);
 	}

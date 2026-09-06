@@ -1,7 +1,3 @@
-/* MSL compatibility header, prepended to every kernel translated for
-   Metal (tools/kernel_tool). get_global_id is only valid inside entry
-   points; it reads the packed-struct __gwo member so sliced dispatches
-   see their global work offset, as on OpenCL. */
 #include <metal_stdlib>
 using namespace metal;
 #define __OPENCL_VERSION__ 120
@@ -10,6 +6,7 @@ using namespace metal;
 #define __constant constant
 #define __local threadgroup
 #define __private thread
+#define __noinline __attribute__((noinline))
 #define get_global_id(d) (__gid[d] + __params.__gwo[d])
 #define get_local_id(d) __lid[d]
 #define get_group_id(d) __wgid[d]

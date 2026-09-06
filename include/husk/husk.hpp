@@ -110,6 +110,9 @@ struct DeviceInfo {
 	bool can_compile_source = false;
 	bool supports_il = false;  /* accepts a binary via load_program_il */
 	bool unified_memory = false;
+	/* Commit granularity of reserve_buffer; 0 = sparse buffers
+	   unavailable on this device. */
+	size_t sparse_chunk_bytes = 0;
 	/* Backend identity: index into the owning Runtime's enumeration. */
 	int enum_index = -1;
 };
@@ -314,8 +317,15 @@ public:
 	   rather than reaching whatever reused the memory. */
 	void release_buffer(Buffer mem);
 
-	/* Total device memory allocated through this Device, in bytes. */
+	/* Total device memory held through this Device, in bytes. */
 	size_t total_allocated() const;
+
+	/* ---- Sparse buffers ---- */
+
+	Buffer reserve_buffer(size_t size, MemFlag flags);
+	bool   commit_buffer(Buffer mem, size_t offset, size_t size);
+	bool   decommit_buffer(Buffer mem, size_t offset, size_t size);
+	size_t committed_bytes(Buffer mem);
 
 	/* ---- Queue ---- */
 

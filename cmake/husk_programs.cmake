@@ -131,6 +131,17 @@ function(husk_stage_programs dir)
 				COMMENT "Translating ${name}.${ext}"
 				VERBATIM)
 			list(APPEND outputs "${out}")
+
+			if(lang STREQUAL "msl")
+				set(lib "${dir}/${name}.metallib")
+				add_custom_command(
+					OUTPUT "${lib}"
+					COMMAND xcrun metal -fno-fast-math "${out}" -o "${lib}"
+					DEPENDS "${out}"
+					COMMENT "Compiling ${name}.metallib"
+					VERBATIM)
+				list(APPEND outputs "${lib}")
+			endif()
 		endforeach()
 	endforeach()
 	add_custom_target(${ARG_TARGET} ALL DEPENDS ${outputs})

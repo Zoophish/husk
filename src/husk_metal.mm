@@ -11,6 +11,8 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unistd.h>
 #include <unordered_map>
@@ -21,6 +23,19 @@ namespace husk {
 
 #define HUSK_INFO(...)  log_info(__VA_ARGS__)
 #define HUSK_ERROR(...) log_error(__VA_ARGS__)
+
+/* Sparse buffers are Metal 4 placement sparse buffers, mapped onto
+   placement heaps of fixed slab size that are released when empty. */
+static constexpr MTLSparsePageSize SPARSE_PAGE = MTLSparsePageSize256;
+static constexpr size_t SPARSE_CHUNK_BYTES = 2u << 20;
+static constexpr size_t SPARSE_SLAB_BYTES = 64u << 20;
+
+static bool placement_sparse_available()
+{
+	if (@available(macOS 26.0, *))
+		return true;
+	return false;
+}
 
 /* ---- Enumeration ---- */
 
@@ -52,6 +67,7 @@ static EnumeratedDevices& enumerated()
 			info.can_compile_source = true;
 			info.supports_il = true;  /* metallib via load_program_il */
 			info.unified_memory = device.hasUnifiedMemory;
+			info.sparse_chunk_bytes = placement_sparse_available() ? SPARSE_CHUNK_BYTES : 0;
 
 			found.infos.push_back(info);
 			found.devices.push_back(device);
@@ -74,10 +90,61 @@ void metal_enumerate(std::vector<DeviceInfo>& infos)
 
 namespace {
 
+/* A placement heap carved into chunk-sized slots. */
+struct SparseSlab {
+	id<MTLHeap> heap = nil;
+	std::vector<uint8_t> used;
+	size_t used_count = 0;
+};
+
+/* Commit state of a sparse buffer and, per chunk, the slab slot mapped
+   behind it. */
+struct SparseMapping {
+	size_t reserved;
+	std::vector<uint8_t> committed;
+	std::vector<uint32_t> slab;
+	std::vector<uint32_t> slot;
+
+	explicit SparseMapping(size_t reserved_bytes)
+		: reserved(reserved_bytes),
+		  committed((reserved_bytes + SPARSE_CHUNK_BYTES - 1) / SPARSE_CHUNK_BYTES, 0),
+		  slab(committed.size(), 0), slot(committed.size(), 0) {}
+
+	size_t bytes(size_t i) const
+	{
+		const size_t start = i * SPARSE_CHUNK_BYTES;
+		return reserved - start < SPARSE_CHUNK_BYTES ? reserved - start : SPARSE_CHUNK_BYTES;
+	}
+
+	size_t committed_bytes() const
+	{
+		size_t total = 0;
+		for (size_t i = 0; i < committed.size(); ++i)
+			if (committed[i]) total += bytes(i);
+		return total;
+	}
+
+	/* Chunk indices covering [offset, offset + size); false outside the reservation. */
+	bool range(size_t offset, size_t size, size_t* first, size_t* end) const
+	{
+		if (size == 0 || offset > reserved || size > reserved - offset)
+			return false;
+		*first = offset / SPARSE_CHUNK_BYTES;
+		*end = (offset + size + SPARSE_CHUNK_BYTES - 1) / SPARSE_CHUNK_BYTES;
+		return true;
+	}
+};
+
+/* Sparse buffers use private storage: host access blits through
+   staging, and their memory is counted per slab. */
 struct DeviceMemRecord {
 	id<MTLBuffer> buffer;
 	size_t size;
 	uint32_t generation;
+	std::unique_ptr<SparseMapping> sparse;  /* null for ordinary buffers */
+
+	/* Bytes counted in total_allocated. */
+	size_t held() const { return sparse ? 0 : size; }
 };
 
 /* Metal binds arguments on the encoder per dispatch, so set_* calls
@@ -198,6 +265,31 @@ public:
 	std::vector<uint32_t> m_free_mem_slots;
 	size_t m_total_allocated = 0;
 
+	/* Mapping updates run on the Metal 4 queue and are undefined while
+	   any command touching the buffer runs on the classic queue; the two
+	   queues order against each other only through shared events. Each
+	   classic command buffer waits for every mapping enqueued so far
+	   (m_map_event) and signals its own completion (m_submit_event);
+	   each mapping batch waits for every classic buffer committed so far
+	   (m_submit_event) and signals the mapping (m_map_event). Counters
+	   captured under m_order_mutex give each side a barrier against only
+	   the work enqueued before it — no cycle. The critical section is
+	   host-side enqueue only; the blocking wait for a mapping to land
+	   runs outside the lock, so a commit from any thread never stalls a
+	   dispatch that holds no lock. */
+	std::mutex m_order_mutex;
+	id<MTL4CommandQueue> m_map_queue = nil;
+	id<MTLSharedEvent> m_map_event = nil;
+	id<MTLSharedEvent> m_submit_event = nil;
+	uint64_t m_map_counter = 0;
+	uint64_t m_submit_counter = 0;
+	size_t m_tile_bytes = 0;
+	std::vector<SparseSlab> m_slabs;
+	/* Binding a sparse buffer makes the buffer resident but not the
+	   placement heaps backing its pages; those must be in a residency
+	   set attached to the queue or reads return zero. */
+	id<MTLResidencySet> m_slab_residency = nil;
+
 	StreamState m_default_stream;
 	std::vector<StreamState> m_streams;
 	std::vector<uint32_t> m_free_stream_slots;
@@ -212,6 +304,21 @@ public:
 			HUSK_ERROR("failed to create Metal command queue");
 			return false;
 		}
+		if (@available(macOS 26.0, *)) {
+			m_map_queue = [device newMTL4CommandQueue];
+			m_map_event = [device newSharedEvent];
+			m_submit_event = [device newSharedEvent];
+			m_tile_bytes = [device sparseTileSizeInBytesForSparsePageSize:SPARSE_PAGE];
+			MTLResidencySetDescriptor* residency_desc = [MTLResidencySetDescriptor new];
+			NSError* residency_error = nil;
+			m_slab_residency = [device newResidencySetWithDescriptor:residency_desc
+				error:&residency_error];
+			if (m_slab_residency)
+				[m_queue addResidencySet:m_slab_residency];
+		}
+		if (!m_map_queue || !m_map_event || !m_submit_event || !m_slab_residency ||
+		    m_tile_bytes == 0 || SPARSE_CHUNK_BYTES % m_tile_bytes != 0)
+			device_info.sparse_chunk_bytes = 0;
 #ifdef HUSK_PROFILE
 		m_zone_counters = [device newBufferWithLength:PROF_ZONE_COUNT * sizeof(unsigned)
 			options:MTLResourceStorageModeShared];
@@ -234,6 +341,13 @@ public:
 		m_free_event_slots.clear();
 		m_mems.clear();
 		m_free_mem_slots.clear();
+		m_slabs.clear();
+		m_map_queue = nil;
+		m_map_event = nil;
+		m_submit_event = nil;
+		m_slab_residency = nil;
+		m_map_counter = 0;
+		m_submit_counter = 0;
 		m_total_allocated = 0;
 		m_kernels.clear();
 		m_kernel_ids.clear();
@@ -286,8 +400,8 @@ public:
 		return library;
 	}
 
-	/* Load <name>.metal from the program directory: a self-contained
-	   translation written by the build (tools/kernel_tool --text). */
+	/* Load <name> from the program directory: the precompiled library
+	   if current, else the source translation. */
 	bool load_program_from_directory(const std::string& name)
 	{
 		if (m_program_dir.empty()) {
@@ -295,10 +409,25 @@ public:
 				name.c_str());
 			return false;
 		}
-		const std::string src_path = m_program_dir + "/" + name + ".metal";
-		const std::string source = read_file_string(src_path);
+		const std::string stem = m_program_dir + "/" + name;
+
+		if (file_is_current(stem + ".metallib", stem + ".metal")) {
+			const std::string image = read_file_string(stem + ".metallib");
+			id<MTLLibrary> library =
+				image.empty() ? nil : build_il(image.data(), image.size());
+			if (library) {
+#ifdef HUSK_PROFILE
+				m_injected_programs.insert(name);
+#endif
+				m_programs[name] = library;
+				HUSK_INFO("loaded program: %s", name.c_str());
+				return true;
+			}
+		}
+
+		const std::string source = read_file_string(stem + ".metal");
 		if (source.empty()) {
-			HUSK_ERROR("failed to read program source: %s", src_path.c_str());
+			HUSK_ERROR("failed to read program source: %s.metal", stem.c_str());
 			return false;
 		}
 		id<MTLLibrary> library = build_source(source);
@@ -334,7 +463,8 @@ public:
 		if (m_programs.find(desc.name) != m_programs.end())
 			return true;
 		if (!m_program_dir.empty() &&
-		    std::filesystem::exists(m_program_dir + "/" + std::string(desc.name) + ".metal"))
+		    (std::filesystem::exists(m_program_dir + "/" + std::string(desc.name) + ".metal") ||
+		     std::filesystem::exists(m_program_dir + "/" + std::string(desc.name) + ".metallib")))
 			return true;
 
 		id<MTLLibrary> library = nil;
@@ -439,7 +569,7 @@ public:
 
 	/* ---- Buffers ---- */
 
-	Buffer store_mem(id<MTLBuffer> buffer, size_t size)
+	Buffer store_mem(id<MTLBuffer> buffer, size_t size, SparseMapping* sparse = nullptr)
 	{
 		uint32_t slot;
 		if (!m_free_mem_slots.empty()) {
@@ -448,10 +578,11 @@ public:
 			m_mems[slot].buffer = buffer;
 			m_mems[slot].size = size;
 		} else {
-			m_mems.push_back(DeviceMemRecord{ buffer, size, 0 });
+			m_mems.push_back(DeviceMemRecord{ buffer, size, 0, nullptr });
 			slot = (uint32_t)m_mems.size() - 1;
 		}
-		m_total_allocated += size;
+		m_mems[slot].sparse.reset(sparse);
+		m_total_allocated += m_mems[slot].held();
 		return { ((uint64_t)m_mems[slot].generation << 32) | (uint64_t)(slot + 1) };
 	}
 
@@ -502,14 +633,24 @@ public:
 	   buffers, and blits queue behind compute. */
 	void sync_transfers()
 	{
-		if (!m_last_transfer)
+		id<MTLCommandBuffer> last;
+		{
+			/* Snapshot under the lock: workers reassign m_last_transfer
+			   from their own blits. The queue is FIFO, so the snapshot
+			   covers every transfer committed before it. Left in place —
+			   clearing it would let one thread's wait skip another's
+			   in-flight transfer; a completed snapshot waits for free. */
+			std::lock_guard<std::mutex> order(m_order_mutex);
+			last = m_last_transfer;
+		}
+		if (!last)
 			return;
 		const auto wait_start = std::chrono::steady_clock::now();
 		/* Fine-grained at first — transfers usually land in microseconds
 		   and this sits on the tile-upload path — then coarse. */
 		int waited_us = 0;
 		for (; waited_us < HUSK_STREAM_WAIT_MS * 1000; ) {
-			const MTLCommandBufferStatus status = m_last_transfer.status;
+			const MTLCommandBufferStatus status = last.status;
 			if (status == MTLCommandBufferStatusCompleted ||
 			    status == MTLCommandBufferStatusError)
 				break;
@@ -527,7 +668,6 @@ public:
 			if (wait_ms > 1.0)
 				HUSK_INFO("sync_transfers: waited %.1f ms", wait_ms);
 		}
-		m_last_transfer = nil;
 	}
 
 	/* ---- BackendDevice ---- */
@@ -620,7 +760,8 @@ public:
 			s->event = [m_device newSharedEvent];
 		@autoreleasepool {
 
-		id<MTLCommandBuffer> command_buffer = [m_queue commandBuffer];
+		std::lock_guard<std::mutex> order(m_order_mutex);
+		id<MTLCommandBuffer> command_buffer = ordered_commands();
 		for (const auto& wait : s->pending_waits)
 			[command_buffer encodeWaitForEvent:wait.first value:wait.second];
 		s->pending_waits.clear();
@@ -688,7 +829,7 @@ public:
 			note_dispatch(command_buffer, kernel, stream,
 				work_dim, global_work_size, global_work_offset);
 		[command_buffer encodeSignalEvent:s->event value:++s->counter];
-		[command_buffer commit];
+		commit_ordered(command_buffer);
 		}
 		return true;
 	}
@@ -870,6 +1011,278 @@ public:
 		return store_mem(buffer, size);
 	}
 
+	/* ---- Sparse buffers ---- */
+
+	Buffer reserve_buffer(size_t size, MemFlag flags) override
+	{
+		(void)flags;
+		if (device_info.sparse_chunk_bytes == 0) {
+			HUSK_ERROR("reserve_buffer: placement sparse buffers need Metal 4");
+			return {};
+		}
+		id<MTLBuffer> buffer = nil;
+		if (@available(macOS 26.0, *))
+			buffer = [m_device newBufferWithLength:size
+			                               options:MTLResourceStorageModePrivate
+			               placementSparsePageSize:SPARSE_PAGE];
+		if (!buffer) {
+			HUSK_ERROR("reserve_buffer: reservation of %llu bytes failed",
+				(unsigned long long)size);
+			return {};
+		}
+		return store_mem(buffer, size, new SparseMapping(size));
+	}
+
+	/* Sparse record and the chunk range of [offset, offset + size). */
+	DeviceMemRecord* resolve_sparse(Buffer mem, size_t offset, size_t size,
+	                                size_t* first, size_t* end, const char* operation)
+	{
+		DeviceMemRecord* record = resolve_mem_record(mem, operation);
+		if (!record) return nullptr;
+		if (!record->sparse) {
+			HUSK_ERROR("%s: buffer is not sparse", operation);
+			return nullptr;
+		}
+		if (!record->sparse->range(offset, size, first, end)) {
+			HUSK_ERROR("%s: range [%zu, +%zu) outside the reservation", operation, offset, size);
+			return nullptr;
+		}
+		return record;
+	}
+
+	/* A free slot, allocating a new slab when every slab is full. */
+	bool acquire_slot(uint32_t* slab_index, uint32_t* slot)
+	{
+		const size_t slots = SPARSE_SLAB_BYTES / SPARSE_CHUNK_BYTES;
+		for (size_t s = 0; s < m_slabs.size(); ++s) {
+			SparseSlab& slab = m_slabs[s];
+			if (!slab.heap || slab.used_count == slots)
+				continue;
+			for (size_t i = 0; i < slots; ++i) {
+				if (slab.used[i]) continue;
+				*slab_index = (uint32_t)s;
+				*slot = (uint32_t)i;
+				return true;
+			}
+		}
+		id<MTLHeap> heap = nil;
+		if (@available(macOS 26.0, *)) {
+			MTLHeapDescriptor* desc = [MTLHeapDescriptor new];
+			desc.type = MTLHeapTypePlacement;
+			desc.size = SPARSE_SLAB_BYTES;
+			desc.storageMode = MTLStorageModePrivate;
+			desc.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+			desc.sparsePageSize = SPARSE_PAGE;
+			desc.maxCompatiblePlacementSparsePageSize = SPARSE_PAGE;
+			heap = [m_device newHeapWithDescriptor:desc];
+		}
+		if (!heap) {
+			HUSK_ERROR("commit_buffer: slab allocation of %zu MB failed", SPARSE_SLAB_BYTES >> 20);
+			return false;
+		}
+		if (@available(macOS 26.0, *)) {
+			[m_slab_residency addAllocation:heap];
+			[m_slab_residency commit];
+		}
+		size_t s = 0;
+		while (s < m_slabs.size() && m_slabs[s].heap) s++;
+		if (s == m_slabs.size())
+			m_slabs.push_back(SparseSlab{});
+		m_slabs[s].heap = heap;
+		m_slabs[s].used.assign(slots, 0);
+		m_slabs[s].used_count = 0;
+		m_total_allocated += SPARSE_SLAB_BYTES;
+		*slab_index = (uint32_t)s;
+		*slot = 0;
+		return true;
+	}
+
+	/* m_order_mutex held. The mapping queue must not run this batch
+	   until every classic buffer committed so far has completed. */
+	void map_batch_begin()
+	{
+		if (@available(macOS 26.0, *))
+			[m_map_queue waitForEvent:m_submit_event value:m_submit_counter];
+	}
+
+	/* m_order_mutex held. Signal the mapping and return its counter; the
+	   caller waits for it outside the lock. */
+	uint64_t map_batch_end()
+	{
+		if (@available(macOS 26.0, *))
+			[m_map_queue signalEvent:m_map_event value:++m_map_counter];
+		return m_map_counter;
+	}
+
+	/* m_order_mutex held. Order the buffer after every mapping enqueued
+	   so far and report its completion so later mappings wait for it. */
+	id<MTLCommandBuffer> ordered_commands()
+	{
+		id<MTLCommandBuffer> command_buffer = [m_queue commandBuffer];
+		if (m_submit_event)
+			[command_buffer encodeWaitForEvent:m_map_event value:m_map_counter];
+		return command_buffer;
+	}
+
+	void commit_ordered(id<MTLCommandBuffer> command_buffer)
+	{
+		if (m_submit_event)
+			[command_buffer encodeSignalEvent:m_submit_event value:++m_submit_counter];
+		[command_buffer commit];
+	}
+
+	/* Block until a mapping batch has landed. Never call under
+	   m_order_mutex: the wait can trail in-flight classic work. */
+	void wait_mapping(uint64_t target)
+	{
+		if (@available(macOS 12.0, *)) {
+			if (![m_map_event waitUntilSignaledValue:target timeoutMS:HUSK_STREAM_WAIT_MS])
+				HUSK_ERROR("sparse mapping did not complete within %d ms", HUSK_STREAM_WAIT_MS);
+		}
+	}
+
+	void map_chunk(DeviceMemRecord& record, size_t i, uint32_t slab_index, uint32_t slot)
+	{
+		SparseSlab& slab = m_slabs[slab_index];
+		const size_t tiles = SPARSE_CHUNK_BYTES / m_tile_bytes;
+		if (@available(macOS 26.0, *)) {
+			MTL4UpdateSparseBufferMappingOperation op;
+			op.mode = MTLSparseTextureMappingModeMap;
+			op.bufferRange = NSMakeRange(i * tiles, tiles);
+			op.heapOffset = (size_t)slot * tiles;
+			[m_map_queue updateBufferMappings:record.buffer heap:slab.heap operations:&op count:1];
+		}
+		slab.used[slot] = 1;
+		slab.used_count++;
+		record.sparse->committed[i] = 1;
+		record.sparse->slab[i] = slab_index;
+		record.sparse->slot[i] = slot;
+	}
+
+	void unmap_chunk(DeviceMemRecord& record, size_t i)
+	{
+		SparseSlab& slab = m_slabs[record.sparse->slab[i]];
+		const size_t tiles = SPARSE_CHUNK_BYTES / m_tile_bytes;
+		if (@available(macOS 26.0, *)) {
+			MTL4UpdateSparseBufferMappingOperation op;
+			op.mode = MTLSparseTextureMappingModeUnmap;
+			op.bufferRange = NSMakeRange(i * tiles, tiles);
+			op.heapOffset = 0;
+			[m_map_queue updateBufferMappings:record.buffer heap:nil operations:&op count:1];
+		}
+		slab.used[record.sparse->slot[i]] = 0;
+		slab.used_count--;
+		record.sparse->committed[i] = 0;
+	}
+
+	/* Take the mutex, free slabs whose chunks are all unmapped. Call
+	   after the unmap batch has landed (wait_mapping). */
+	void release_empty_slabs()
+	{
+		std::lock_guard<std::mutex> order(m_order_mutex);
+		bool removed = false;
+		for (SparseSlab& slab : m_slabs) {
+			if (!slab.heap || slab.used_count > 0)
+				continue;
+			if (@available(macOS 26.0, *))
+				[m_slab_residency removeAllocation:slab.heap];
+			removed = true;
+			slab.heap = nil;
+			m_total_allocated -= SPARSE_SLAB_BYTES;
+		}
+		if (removed) {
+			if (@available(macOS 26.0, *))
+				[m_slab_residency commit];
+		}
+	}
+
+	bool commit_buffer(Buffer mem, size_t offset, size_t size) override
+	{
+		size_t first, end;
+		DeviceMemRecord* record = resolve_sparse(mem, offset, size, &first, &end, "commit_buffer");
+		if (!record) return false;
+		@autoreleasepool {
+		bool ok = true;
+		uint64_t target = 0;
+		{
+			std::lock_guard<std::mutex> order(m_order_mutex);
+			bool touched = false;
+			for (size_t i = first; ok && i < end; ++i) {
+				if (record->sparse->committed[i])
+					continue;
+				if (!touched) {
+					map_batch_begin();
+					touched = true;
+				}
+				uint32_t slab_index, slot;
+				ok = acquire_slot(&slab_index, &slot);
+				if (ok)
+					map_chunk(*record, i, slab_index, slot);
+			}
+			if (touched)
+				target = map_batch_end();
+		}
+		if (target)
+			wait_mapping(target);
+		return ok;
+		}
+	}
+
+	bool decommit_buffer(Buffer mem, size_t offset, size_t size) override
+	{
+		size_t first, end;
+		DeviceMemRecord* record = resolve_sparse(mem, offset, size, &first, &end, "decommit_buffer");
+		if (!record) return false;
+		@autoreleasepool {
+		uint64_t target = 0;
+		{
+			std::lock_guard<std::mutex> order(m_order_mutex);
+			bool touched = false;
+			for (size_t i = first; i < end; ++i) {
+				if (!record->sparse->committed[i])
+					continue;
+				if (!touched) {
+					map_batch_begin();
+					touched = true;
+				}
+				unmap_chunk(*record, i);
+			}
+			if (touched)
+				target = map_batch_end();
+		}
+		if (target) {
+			wait_mapping(target);
+			release_empty_slabs();
+		}
+		}
+		return true;
+	}
+
+	/* The command buffer retains the staging buffer until the copy completes. */
+	void blit_to_private(id<MTLBuffer> dst, size_t offset, const void* data, size_t size)
+	{
+		@autoreleasepool {
+		id<MTLBuffer> staging = [m_device newBufferWithBytes:data length:size
+			options:MTLResourceStorageModeShared];
+		std::lock_guard<std::mutex> order(m_order_mutex);
+		id<MTLCommandBuffer> command_buffer = ordered_commands();
+		id<MTLBlitCommandEncoder> blit = [command_buffer blitCommandEncoder];
+		[blit copyFromBuffer:staging sourceOffset:0 toBuffer:dst destinationOffset:offset size:size];
+		[blit endEncoding];
+		commit_ordered(command_buffer);
+		m_last_transfer = command_buffer;
+		}
+	}
+
+	size_t committed_bytes(Buffer mem) override
+	{
+		DeviceMemRecord* record = resolve_mem_record(mem, "committed_bytes");
+		if (!record || !record->sparse)
+			return 0;
+		std::lock_guard<std::mutex> order(m_order_mutex);
+		return record->sparse->committed_bytes();
+	}
+
 	Buffer write_buffer(const void* data, size_t size, MemFlag flags) override
 	{
 		const Buffer handle = create_buffer(size, flags);
@@ -886,6 +1299,25 @@ public:
 		if (!record) return;
 		const auto wait_start = std::chrono::steady_clock::now();
 		wait_stream(m_default_stream);
+		if (record->sparse) {
+			@autoreleasepool {
+			id<MTLBuffer> staging = [m_device newBufferWithLength:size
+				options:MTLResourceStorageModeShared];
+			id<MTLCommandBuffer> command_buffer;
+			{
+				std::lock_guard<std::mutex> order(m_order_mutex);
+				command_buffer = ordered_commands();
+				id<MTLBlitCommandEncoder> blit = [command_buffer blitCommandEncoder];
+				[blit copyFromBuffer:record->buffer sourceOffset:0 toBuffer:staging
+				        destinationOffset:0 size:size];
+				[blit endEncoding];
+				commit_ordered(command_buffer);
+			}
+			[command_buffer waitUntilCompleted];
+			memcpy(data, staging.contents, size);
+			}
+			return;
+		}
 		if (gpu_log_enabled()) {
 			const double wait_ms = std::chrono::duration<double, std::milli>(
 				std::chrono::steady_clock::now() - wait_start).count();
@@ -898,6 +1330,11 @@ public:
 	{
 		DeviceMemRecord* record = resolve_mem_record(mem, "update_buffer");
 		if (!record) return false;
+		if (record->sparse) {
+			blit_to_private(record->buffer, offset, data, size);
+			sync_transfers();
+			return true;
+		}
 		sync_transfers();
 		memcpy((unsigned char*)record->buffer.contents + offset, data, size);
 		return true;
@@ -905,6 +1342,12 @@ public:
 
 	bool update_buffer_async(Buffer mem, const void* data, size_t size, size_t offset) override
 	{
+		DeviceMemRecord* record = resolve_mem_record(mem, "update_buffer_async");
+		if (!record) return false;
+		if (record->sparse) {
+			blit_to_private(record->buffer, offset, data, size);
+			return true;
+		}
 		return update_buffer(mem, data, size, offset);
 	}
 
@@ -916,7 +1359,8 @@ public:
 		if (!src_record || !dst_record) return false;
 
 		@autoreleasepool {
-		id<MTLCommandBuffer> command_buffer = [m_queue commandBuffer];
+		std::lock_guard<std::mutex> order(m_order_mutex);
+		id<MTLCommandBuffer> command_buffer = ordered_commands();
 		id<MTLBlitCommandEncoder> blit = [command_buffer blitCommandEncoder];
 		[blit copyFromBuffer:src_record->buffer sourceOffset:src_offset
 		        toBuffer:dst_record->buffer destinationOffset:dst_offset size:size];
@@ -930,7 +1374,7 @@ public:
 					(cb.GPUStartTime - cb.kernelEndTime) * 1000.0);
 			}];
 		}
-		[command_buffer commit];
+		commit_ordered(command_buffer);
 		m_last_transfer = command_buffer;
 		}
 		return true;
@@ -942,11 +1386,12 @@ public:
 		if (!record) return false;
 
 		@autoreleasepool {
-		id<MTLCommandBuffer> command_buffer = [m_queue commandBuffer];
+		std::lock_guard<std::mutex> order(m_order_mutex);
+		id<MTLCommandBuffer> command_buffer = ordered_commands();
 		id<MTLBlitCommandEncoder> blit = [command_buffer blitCommandEncoder];
 		[blit fillBuffer:record->buffer range:NSMakeRange(offset, size) value:0];
 		[blit endEncoding];
-		[command_buffer commit];
+		commit_ordered(command_buffer);
 		m_last_transfer = command_buffer;
 		}
 		return true;
@@ -957,9 +1402,34 @@ public:
 		if (!mem) return;
 		DeviceMemRecord* record = resolve_mem_record(mem, "release_buffer");
 		if (!record) return;
-		m_total_allocated -= record->size;
+		if (record->sparse) {
+			@autoreleasepool {
+			uint64_t target = 0;
+			{
+				std::lock_guard<std::mutex> order(m_order_mutex);
+				bool touched = false;
+				for (size_t i = 0; i < record->sparse->committed.size(); ++i) {
+					if (!record->sparse->committed[i])
+						continue;
+					if (!touched) {
+						map_batch_begin();
+						touched = true;
+					}
+					unmap_chunk(*record, i);
+				}
+				if (touched)
+					target = map_batch_end();
+			}
+			if (target) {
+				wait_mapping(target);
+				release_empty_slabs();
+			}
+			}
+		}
+		m_total_allocated -= record->held();
 		record->buffer = nil;
 		record->size = 0;
+		record->sparse.reset();
 		record->generation++;
 		m_free_mem_slots.push_back((uint32_t)(mem.id & 0xffffffffu) - 1);
 	}

@@ -13,6 +13,8 @@ void log_error(const char* fmt, ...);
 
 std::string read_file_string(const std::string& path);
 
+bool file_is_current(const std::string& path, const std::string& relative_to);
+
 /* Directory of the module husk's code is linked into (the host
    executable or shared library). Relative program directories resolve
    against it. */
@@ -66,6 +68,15 @@ public:
 	virtual bool zero_buffer(Buffer mem, size_t size, size_t offset) = 0;
 	virtual void release_buffer(Buffer mem) = 0;
 	virtual size_t total_allocated() const = 0;
+
+	/* Optional: defaults report sparse buffers unavailable. */
+	virtual Buffer reserve_buffer(size_t size, MemFlag flags)
+	{ (void)size; (void)flags; log_error("reserve_buffer: unsupported on this device"); return {}; }
+	virtual bool commit_buffer(Buffer mem, size_t offset, size_t size)
+	{ (void)mem; (void)offset; (void)size; return false; }
+	virtual bool decommit_buffer(Buffer mem, size_t offset, size_t size)
+	{ (void)mem; (void)offset; (void)size; return false; }
+	virtual size_t committed_bytes(Buffer mem) { (void)mem; return 0; }
 
 	virtual void flush() = 0;
 	virtual void finish() = 0;

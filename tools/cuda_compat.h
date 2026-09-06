@@ -1,12 +1,10 @@
-/* CUDA compatibility header, prepended to every kernel translated for
-   CUDA (tools/kernel_tool). */
-
 #define __OPENCL_VERSION__ 120
 #define __kernel extern "C" __global__
 #define __global
 #define __constant const
 #define __local __shared__
 #define __private
+#define __noinline __noinline__
 typedef unsigned char uchar;
 typedef unsigned short ushort;
 typedef unsigned int uint;

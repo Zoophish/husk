@@ -57,19 +57,19 @@ typedef enum {
 
 typedef struct husk_device_info {
 	char name[256];
-	husk_api api;             /* the API this device is reached through */
+	husk_api api;               /* the API this device is reached through */
 	char vendor[64];
-	char version[64];         /* backend version string */
+	char version[64];           /* backend version string */
 	husk_device_type type;
 	size_t global_mem_bytes;
-	size_t max_alloc_bytes;   /* largest single buffer */
+	size_t max_alloc_bytes;     /* largest single buffer */
 	size_t max_work_group_size;
 	unsigned compute_units;
 	bool can_compile_source;
-	bool supports_il;         /* accepts a binary via husk_load_program_il */
+	bool supports_il;           /* accepts a binary via husk_load_program_il */
 	bool unified_memory;
-	/* Backend identity: index into the owning runtime's enumeration. */
-	int enum_index;
+	size_t sparse_chunk_bytes;  /* commit granularity of husk_reserve_buffer; 0 = unavailable. */
+	int enum_index;             /* backend identity: index into the owning runtime's enumeration. */
 } husk_device_info;
 
 /* Entry point. Enumerates the devices of every backend compiled in.
@@ -228,8 +228,15 @@ bool husk_zero_buffer(husk_device* device, husk_buffer mem, size_t size, size_t 
    rather than reaching whatever reused the memory. */
 void husk_release_buffer(husk_device* device, husk_buffer mem);
 
-/* Total device memory allocated through this device, in bytes. */
+/* Total device memory held through this device, in bytes. */
 size_t husk_total_allocated(const husk_device* device);
+
+/* ---- Sparse buffers ---- */
+
+husk_buffer husk_reserve_buffer(husk_device* device, size_t size, husk_mem_flag flags);
+bool husk_commit_buffer(husk_device* device, husk_buffer mem, size_t offset, size_t size);
+bool husk_decommit_buffer(husk_device* device, husk_buffer mem, size_t offset, size_t size);
+size_t husk_committed_bytes(husk_device* device, husk_buffer mem);
 
 /* ---- Queue ---- */
 

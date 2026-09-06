@@ -1,0 +1,1476 @@
+#include "backend.h"
+
+#import <Metal/Metal.h>
+#import <Foundation/Foundation.h>
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace husk {
+
+#define HUSK_INFO(...)  log_info(__VA_ARGS__)
+#define HUSK_ERROR(...) log_error(__VA_ARGS__)
+
+/* Placement sparse: the reservation is divided into chunks, each chunk
+   backed by one slot of a placement heap. Chunk size is the granule the
+   pool commits; slab size is the heap husk allocates from the OS. */
+static constexpr MTLSparsePageSize SPARSE_PAGE = MTLSparsePageSize256;
+static constexpr size_t SPARSE_CHUNK_BYTES = 2u << 20;
+static constexpr size_t SPARSE_SLAB_BYTES  = 64u << 20;
+
+/* Argument-table capacity. 31 is the Metal ceiling; the busiest kernels bind
+   ~29 (28 buffers plus the trailing constants), so it is headroom to spare. */
+static constexpr NSUInteger MAX_BUFFER_BINDINGS = 31;
+
+/* Host wait bound. A faulted or wedged queue never completes, so waits are
+   bounded and past the deadline the work is treated as dead. Cold Metal 4
+   pipeline finalisation can make a first dispatch take tens of seconds, so
+   the default is generous; HUSK_WAIT_MS overrides it. */
+static int wait_ms()
+{
+	static const int ms = [] {
+		const char* env = getenv("HUSK_WAIT_MS");
+		const int value = env ? atoi(env) : 0;
+		return value > 0 ? value : 60000;
+	}();
+	return ms;
+}
+
+static bool metal4_available()
+{
+	if (@available(macOS 26.0, *))
+		return true;
+	return false;
+}
+
+static bool gpu_log_enabled()
+{
+	static const bool enabled = getenv("HUSK_GPU_LOG") != nullptr;
+	return enabled;
+}
+
+/* ---- Enumeration ---- */
+
+namespace {
+
+struct EnumeratedDevices {
+	std::vector<DeviceInfo> infos;
+	std::vector<id<MTLDevice>> devices;
+};
+
+static EnumeratedDevices& enumerated()
+{
+	static EnumeratedDevices cache = [] {
+		EnumeratedDevices found;
+		@autoreleasepool {
+		NSArray<id<MTLDevice>>* all = MTLCopyAllDevices();
+		for (id<MTLDevice> device in all) {
+			DeviceInfo info;
+			info.api = Api::METAL;
+			info.enum_index = (int)found.devices.size();
+			snprintf(info.name, sizeof(info.name), "%s", device.name.UTF8String);
+			snprintf(info.vendor, sizeof(info.vendor), "Apple");
+			snprintf(info.version, sizeof(info.version), "Metal 4");
+			info.type = DeviceType::GPU;
+			info.global_mem_bytes = (size_t)device.recommendedMaxWorkingSetSize;
+			info.max_alloc_bytes = (size_t)device.maxBufferLength;
+			info.max_work_group_size = (size_t)device.maxThreadsPerThreadgroup.width;
+			info.compute_units = 0;  /* not exposed by Metal */
+			info.can_compile_source = true;
+			info.supports_il = true;  /* metallib via load_program_il */
+			info.unified_memory = device.hasUnifiedMemory;
+			info.sparse_chunk_bytes = metal4_available() ? SPARSE_CHUNK_BYTES : 0;
+
+			found.infos.push_back(info);
+			found.devices.push_back(device);
+		}
+		}
+		return found;
+	}();
+	return cache;
+}
+
+} /* anonymous namespace */
+
+void metal_enumerate(std::vector<DeviceInfo>& infos)
+{
+	for (const DeviceInfo& info : enumerated().infos)
+		infos.push_back(info);
+}
+
+/* ---- Device ---- */
+
+namespace {
+
+/* A placement heap divided into chunk-sized slots. */
+struct SparseSlab {
+	id<MTLHeap> heap = nil;
+	std::vector<uint8_t> used;
+	size_t used_count = 0;
+};
+
+/* Commit state of a sparse buffer and, per chunk, the slab slot backing it. */
+struct SparseMapping {
+	size_t reserved;
+	std::vector<uint8_t> committed;
+	std::vector<uint32_t> slab;
+	std::vector<uint32_t> slot;
+
+	explicit SparseMapping(size_t reserved_bytes)
+		: reserved(reserved_bytes),
+		  committed((reserved_bytes + SPARSE_CHUNK_BYTES - 1) / SPARSE_CHUNK_BYTES, 0),
+		  slab(committed.size(), 0), slot(committed.size(), 0) {}
+
+	size_t bytes(size_t i) const
+	{
+		const size_t start = i * SPARSE_CHUNK_BYTES;
+		return reserved - start < SPARSE_CHUNK_BYTES ? reserved - start : SPARSE_CHUNK_BYTES;
+	}
+
+	size_t committed_bytes() const
+	{
+		size_t total = 0;
+		for (size_t i = 0; i < committed.size(); ++i)
+			if (committed[i]) total += bytes(i);
+		return total;
+	}
+
+	/* Chunk indices covering [offset, offset + size); false outside the reservation. */
+	bool range(size_t offset, size_t size, size_t* first, size_t* end) const
+	{
+		if (size == 0 || offset > reserved || size > reserved - offset)
+			return false;
+		*first = offset / SPARSE_CHUNK_BYTES;
+		*end = (offset + size + SPARSE_CHUNK_BYTES - 1) / SPARSE_CHUNK_BYTES;
+		return true;
+	}
+};
+
+struct BufferRecord {
+	id<MTLBuffer> buffer;
+	size_t size;
+	uint32_t generation;
+	std::unique_ptr<SparseMapping> sparse;  /* null for ordinary buffers */
+
+	/* Bytes counted in total_allocated; sparse storage is counted per slab. */
+	size_t held() const { return sparse ? 0 : size; }
+};
+
+/* A buffer whose handle was released while GPU work might still read it.
+   Stays resident and alive until the timeline passes the value current
+   at release. */
+struct RetiredBuffer {
+	id<MTLBuffer> buffer;
+	uint64_t fence;
+};
+
+/* Staged kernel arguments: buffer bindings by index, and by-value bytes
+   packed into one trailing constants binding at dispatch. */
+struct StagedArg {
+	unsigned index;
+	id<MTLBuffer> buffer;             /* set for buffer args */
+	std::vector<unsigned char> bytes; /* set for by-value args */
+	size_t align = 0;                 /* host type alignment; 0 = from size */
+};
+
+struct KernelRecord {
+	id<MTLComputePipelineState> pipeline;
+	std::vector<StagedArg> args;
+	std::string name;
+	bool zone_counters = false;
+};
+
+/* Per-dispatch recording state. A dispatch binds addresses into its own
+   argument table and writes by-value args into its own constants buffer;
+   both must stay stable until the dispatch executes, so a context returns
+   to the pool only once the timeline passes the value it was committed at. */
+struct DispatchContext {
+	id<MTL4CommandAllocator> allocator;
+	id<MTL4CommandBuffer> command_buffer;
+	id<MTL4ArgumentTable> arg_table;
+	id<MTLBuffer> constants;
+	uint64_t fence = 0;
+};
+
+/* Streams are a logical grouping for the caller's cross-dependency events;
+   all work runs on the one queue and orders through barriers. */
+struct StreamState {
+	id<MTLSharedEvent> event = nil;   /* created on first dispatch */
+	uint64_t counter = 0;
+	std::vector<std::pair<id<MTLSharedEvent>, uint64_t>> pending_waits;
+	uint32_t generation = 0;
+	bool alive = false;
+};
+
+struct EventRecord {
+	id<MTLSharedEvent> event = nil;   /* nil = trivially complete */
+	uint64_t value = 0;
+	uint32_t generation = 0;
+	bool alive = false;
+};
+
+struct PendingDispatch {
+	id<MTLSharedEvent> done;
+	uint64_t done_value;
+	const char* kernel;
+	uint64_t stream;
+	uint64_t sequence;
+	size_t work_offset;
+	size_t work_size;
+};
+
+/* Names for MTL4CommandQueueErrorDomain codes. A GPU address fault is
+   reported as a timeout on this API, so the name says so: the two are
+   indistinguishable from the feedback alone. */
+static const char* queue_error_name(NSInteger code)
+{
+	switch (code) {
+	case 1: return "timeout or address fault";
+	case 2: return "GPU access not permitted";
+	case 3: return "out of memory";
+	case 4: return "device removed";
+	case 5: return "GPU access revoked after repeated faults";
+	case 6: return "internal error";
+	default: return "unknown error";
+	}
+}
+
+/* Barrier that orders a dispatch or copy after every prior producer on the
+   queue — compute, copy, and sparse mapping — reproducing the automatic
+   hazard tracking of classic Metal on the explicit Metal 4 model. */
+static constexpr MTLStages QUEUE_PRODUCER_STAGES =
+	MTLStageDispatch | MTLStageBlit | MTLStageResourceState;
+
+
+class MetalDevice final : public BackendDevice {
+public:
+	DeviceInfo device_info;
+	id<MTLDevice> m_device = nil;
+	id<MTL4CommandQueue> m_queue = nil;
+	id<MTL4Compiler> m_compiler = nil;
+
+	/* Serialises host-side device state — buffer/slab/context tables, the
+	   residency set, and the queue's own enqueue order — because the pool
+	   commits and writes tiles from worker threads while the frame thread
+	   dispatches. It guards enqueue only; every blocking wait for the GPU
+	   is taken outside it, so a commit never stalls a dispatch or wedges
+	   the queue. Internal helpers run with it already held. */
+	std::mutex m_mutex;
+
+	/* Every buffer and heap bound by address must be resident; the set is
+	   attached to the queue and re-committed when its membership changes. */
+	id<MTLResidencySet> m_residency = nil;
+	bool m_residency_dirty = false;
+
+	/* Host-visible timeline: signalled after every commit, so the host can
+	   tell when a dispatch context or retired buffer is safe to reclaim. */
+	id<MTLSharedEvent> m_timeline = nil;
+	uint64_t m_timeline_value = 0;
+
+	std::string m_program_dir;
+	std::unordered_map<std::string, id<MTLLibrary>> m_programs;
+	std::unordered_set<std::string> m_injected_programs;
+	id<MTLBuffer> m_zone_counters = nil;
+
+	std::vector<KernelRecord> m_kernels;                  /* id = index + 1 */
+	std::deque<std::string> m_kernel_names;
+	std::unordered_map<std::string, uint64_t> m_kernel_ids;
+
+	std::vector<DispatchContext> m_ctx_pool;
+
+	std::vector<BufferRecord> m_mems;
+	std::vector<uint32_t> m_free_mem_slots;
+	std::vector<RetiredBuffer> m_retired;
+	size_t m_total_allocated = 0;
+
+	size_t m_tile_bytes = 0;
+	std::vector<SparseSlab> m_slabs;
+
+	StreamState m_default_stream;
+	std::vector<StreamState> m_streams;
+	std::vector<uint32_t> m_free_stream_slots;
+	std::vector<EventRecord> m_events;
+	std::vector<uint32_t> m_free_event_slots;
+
+	/* Dispatch profiling. */
+	bool m_profiling = false;
+	uint64_t m_prof_sequence = 0;
+	std::deque<PendingDispatch> m_pending;
+	bool m_prof_drop_logged = false;
+	static constexpr size_t PROF_PENDING_CAP = 16384;
+
+	bool initialize(id<MTLDevice> device)
+	{
+		if (!metal4_available()) {
+			HUSK_ERROR("Metal backend requires Metal 4 (macOS 26 or later)");
+			return false;
+		}
+		m_device = device;
+		if (@available(macOS 26.0, *)) {
+			m_queue = [device newMTL4CommandQueue];
+			NSError* error = nil;
+			m_compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new]
+			                                         error:&error];
+			if (!m_compiler)
+				HUSK_ERROR("failed to create Metal 4 compiler: %s",
+					error ? error.localizedDescription.UTF8String : "unknown error");
+			MTLResidencySetDescriptor* desc = [MTLResidencySetDescriptor new];
+			m_residency = [device newResidencySetWithDescriptor:desc error:&error];
+			if (m_residency)
+				[m_queue addResidencySet:m_residency];
+			m_tile_bytes = [device sparseTileSizeInBytesForSparsePageSize:SPARSE_PAGE];
+			m_timeline = [device newSharedEvent];
+		}
+		if (!m_queue || !m_compiler || !m_residency || !m_timeline) {
+			HUSK_ERROR("failed to create Metal 4 command queue objects");
+			return false;
+		}
+		if (m_tile_bytes == 0 || SPARSE_CHUNK_BYTES % m_tile_bytes != 0)
+			device_info.sparse_chunk_bytes = 0;
+#ifdef HUSK_PROFILE
+		m_zone_counters = [device newBufferWithLength:PROF_ZONE_COUNT * sizeof(unsigned)
+			options:MTLResourceStorageModeShared];
+		if (!m_zone_counters) {
+			HUSK_ERROR("failed to create zone counter buffer");
+			return false;
+		}
+		memset(m_zone_counters.contents, 0, PROF_ZONE_COUNT * sizeof(unsigned));
+		residency_add(m_zone_counters);
+#endif
+		return true;
+	}
+
+	void cleanup()
+	{
+		m_pending.clear();
+		m_default_stream = {};
+		m_streams.clear();
+		m_free_stream_slots.clear();
+		m_events.clear();
+		m_free_event_slots.clear();
+		m_ctx_pool.clear();
+		m_mems.clear();
+		m_free_mem_slots.clear();
+		m_retired.clear();
+		m_slabs.clear();
+		m_residency = nil;
+		m_timeline = nil;
+		m_queue = nil;
+		m_compiler = nil;
+		m_total_allocated = 0;
+		m_kernels.clear();
+		m_kernel_ids.clear();
+		m_programs.clear();
+		m_injected_programs.clear();
+		m_zone_counters = nil;
+		m_device = nil;
+	}
+
+	/* ---- Residency ---- */
+
+	void residency_add(id<MTLAllocation> allocation)
+	{
+		if (@available(macOS 26.0, *)) {
+			[m_residency addAllocation:allocation];
+			m_residency_dirty = true;
+		}
+	}
+
+	void residency_remove(id<MTLAllocation> allocation)
+	{
+		if (@available(macOS 26.0, *)) {
+			[m_residency removeAllocation:allocation];
+			m_residency_dirty = true;
+		}
+	}
+
+	/* Apply pending membership changes before the queue reads the set. */
+	void residency_flush()
+	{
+		if (!m_residency_dirty)
+			return;
+		if (@available(macOS 26.0, *)) {
+			[m_residency commit];
+			[m_residency requestResidency];
+		}
+		m_residency_dirty = false;
+	}
+
+	/* ---- Timeline and reclaim ---- */
+
+	bool timeline_passed(uint64_t value) const
+	{
+		return m_timeline.signaledValue >= value;
+	}
+
+	void reclaim_retired()
+	{
+		size_t kept = 0;
+		for (RetiredBuffer& r : m_retired) {
+			if (timeline_passed(r.fence)) {
+				residency_remove(r.buffer);
+				r.buffer = nil;
+				continue;
+			}
+			m_retired[kept++] = r;
+		}
+		m_retired.resize(kept);
+	}
+
+	/* ---- Program loading ---- */
+
+	id<MTLLibrary> build_source(const std::string& source)
+	{
+		@autoreleasepool {
+		NSError* error = nil;
+		MTLCompileOptions* options = [MTLCompileOptions new];
+		if (@available(macOS 15.0, *))
+			options.mathMode = MTLMathModeSafe;
+		id<MTLLibrary> library = [m_device
+			newLibraryWithSource:@(source.c_str()) options:options error:&error];
+		if (!library) {
+			HUSK_ERROR("kernel compile failed:\n%s",
+				error ? error.localizedDescription.UTF8String : "unknown error");
+			return nil;
+		}
+		if (error)
+			HUSK_INFO("kernel compile log:\n%s", error.localizedDescription.UTF8String);
+		return library;
+		}
+	}
+
+	id<MTLLibrary> build_il(const void* bytes, size_t size)
+	{
+		dispatch_data_t data = dispatch_data_create(bytes, size,
+			nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+		NSError* error = nil;
+		id<MTLLibrary> library = [m_device newLibraryWithData:data error:&error];
+		if (!library)
+			HUSK_ERROR("metallib load failed: %s",
+				error ? error.localizedDescription.UTF8String : "unknown error");
+		return library;
+	}
+
+	bool load_program_from_directory(const std::string& name)
+	{
+		if (m_program_dir.empty()) {
+			HUSK_ERROR("program '%s' is not compiled and no program directory is set",
+				name.c_str());
+			return false;
+		}
+		const std::string stem = m_program_dir + "/" + name;
+
+		if (file_is_current(stem + ".metallib", stem + ".metal")) {
+			const std::string image = read_file_string(stem + ".metallib");
+			id<MTLLibrary> library =
+				image.empty() ? nil : build_il(image.data(), image.size());
+			if (library) {
+#ifdef HUSK_PROFILE
+				m_injected_programs.insert(name);
+#endif
+				m_programs[name] = library;
+				HUSK_INFO("loaded program: %s", name.c_str());
+				return true;
+			}
+		}
+
+		const std::string source = read_file_string(stem + ".metal");
+		if (source.empty()) {
+			HUSK_ERROR("failed to read program source: %s.metal", stem.c_str());
+			return false;
+		}
+		id<MTLLibrary> library = build_source(source);
+		if (!library) return false;
+		note_injected(name, source);
+		m_programs[name] = library;
+		HUSK_INFO("compiled program: %s", name.c_str());
+		return true;
+	}
+
+	void install_program(const std::string& name, id<MTLLibrary> library)
+	{
+		m_programs[name] = library;
+	}
+
+	void note_injected(const std::string& name, const std::string& source)
+	{
+#ifdef HUSK_PROFILE
+		if (source.find("__husk_prof") != std::string::npos)
+			m_injected_programs.insert(name);
+#else
+		(void)name; (void)source;
+#endif
+	}
+
+	bool ensure_program(const ProgramDesc& desc) override
+	{
+		if (!desc.name) {
+			HUSK_ERROR("ensure_program: descriptor has no name");
+			return false;
+		}
+		if (m_programs.find(desc.name) != m_programs.end())
+			return true;
+		if (!m_program_dir.empty() &&
+		    (std::filesystem::exists(m_program_dir + "/" + std::string(desc.name) + ".metal") ||
+		     std::filesystem::exists(m_program_dir + "/" + std::string(desc.name) + ".metallib")))
+			return true;
+
+		id<MTLLibrary> library = nil;
+		if (desc.il && desc.il_size) {
+			library = build_il(desc.il, desc.il_size);
+#ifdef HUSK_PROFILE
+			if (library)
+				m_injected_programs.insert(desc.name);
+#endif
+		}
+		if (!library && desc.msl) {
+			library = build_source(desc.msl);
+			if (library)
+				note_injected(desc.name, desc.msl);
+		}
+		if (!library) {
+			HUSK_ERROR("ensure_program: no usable representation for '%s'", desc.name);
+			return false;
+		}
+		install_program(desc.name, library);
+		return true;
+	}
+
+	/* ---- Kernels ---- */
+
+	Kernel get_kernel(const std::string& program_name, const std::string& kernel_name)
+	{
+		const std::string full_name = program_name + "::" + kernel_name;
+
+		auto it = m_kernel_ids.find(full_name);
+		if (it != m_kernel_ids.end())
+			return { it->second };
+
+		auto program_it = m_programs.find(program_name);
+		if (program_it == m_programs.end()) {
+			if (!load_program_from_directory(program_name))
+				return {};
+			program_it = m_programs.find(program_name);
+		}
+
+		@autoreleasepool {
+		id<MTLComputePipelineState> pipeline = nil;
+		if (@available(macOS 26.0, *)) {
+			MTL4LibraryFunctionDescriptor* fn = [MTL4LibraryFunctionDescriptor new];
+			fn.library = program_it->second;
+			fn.name = @(kernel_name.c_str());
+			MTL4ComputePipelineDescriptor* desc = [MTL4ComputePipelineDescriptor new];
+			desc.computeFunctionDescriptor = fn;
+			NSError* error = nil;
+			pipeline = [m_compiler newComputePipelineStateWithDescriptor:desc
+			                                         compilerTaskOptions:nil
+			                                                       error:&error];
+			if (!pipeline) {
+				HUSK_ERROR("pipeline creation failed for '%s': %s", full_name.c_str(),
+					error ? error.localizedDescription.UTF8String : "unknown error");
+				return {};
+			}
+		}
+
+		if (gpu_log_enabled())
+			HUSK_INFO("%s: pipeline max threads %lu, execution width %lu",
+				full_name.c_str(),
+				(unsigned long)pipeline.maxTotalThreadsPerThreadgroup,
+				(unsigned long)pipeline.threadExecutionWidth);
+
+		const bool zone_counters =
+			m_injected_programs.find(program_name) != m_injected_programs.end();
+		m_kernels.push_back(KernelRecord{ pipeline, {}, full_name, zone_counters });
+		m_kernel_names.push_back(full_name);
+		const uint64_t id = (uint64_t)m_kernels.size();
+		m_kernel_ids[full_name] = id;
+		return { id };
+		}
+	}
+
+	KernelRecord* resolve_kernel(Kernel handle, const char* operation)
+	{
+		if (handle.id == 0 || handle.id > m_kernels.size()) {
+			HUSK_ERROR("%s: invalid kernel handle %llu",
+				operation, (unsigned long long)handle.id);
+			return nullptr;
+		}
+		return &m_kernels[handle.id - 1];
+	}
+
+	void stage_arg(KernelRecord& kernel, unsigned index,
+	               id<MTLBuffer> buffer, const void* data, size_t size, size_t align)
+	{
+		auto it = kernel.args.begin();
+		while (it != kernel.args.end() && it->index < index)
+			++it;
+		if (it == kernel.args.end() || it->index != index)
+			it = kernel.args.insert(it, StagedArg{index, nil, {}});
+		it->buffer = buffer;
+		it->bytes.assign((const unsigned char*)data,
+			(const unsigned char*)data + (data ? size : 0));
+		it->align = align;
+	}
+
+	/* ---- Dispatch contexts ---- */
+
+	/* A context whose last dispatch has completed, else a fresh one. */
+	DispatchContext* acquire_context()
+	{
+		for (DispatchContext& ctx : m_ctx_pool) {
+			if (ctx.fence != 0 && !timeline_passed(ctx.fence))
+				continue;
+			if (@available(macOS 26.0, *))
+				[ctx.allocator reset];
+			return &ctx;
+		}
+		DispatchContext ctx;
+		if (@available(macOS 26.0, *)) {
+			ctx.allocator = [m_device newCommandAllocator];
+			ctx.command_buffer = [m_device newCommandBuffer];
+			MTL4ArgumentTableDescriptor* desc = [MTL4ArgumentTableDescriptor new];
+			desc.maxBufferBindCount = MAX_BUFFER_BINDINGS;
+			NSError* error = nil;
+			ctx.arg_table = [m_device newArgumentTableWithDescriptor:desc error:&error];
+			if (!ctx.arg_table)
+				HUSK_ERROR("failed to create argument table: %s",
+					error ? error.localizedDescription.UTF8String : "unknown error");
+			ctx.constants = [m_device newBufferWithLength:4096
+				options:MTLResourceStorageModeShared];
+			residency_add(ctx.constants);
+		}
+		m_ctx_pool.push_back(ctx);
+		return &m_ctx_pool.back();
+	}
+
+	/* Signal the timeline and the stream event after committed work. The
+	   feedback handler reports GPU errors always and timing under the log,
+	   the way the classic completion handler did. */
+	uint64_t commit_context(DispatchContext* ctx, StreamState* s, std::string label)
+	{
+		if (@available(macOS 26.0, *)) {
+			MTL4CommitOptions* options = [MTL4CommitOptions new];
+			const bool log = gpu_log_enabled();
+			if (log)
+				HUSK_INFO("submit: %s", label.c_str());
+			[options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+				if (feedback.error)
+					HUSK_ERROR("%s: command buffer failed: %s (%s code %ld, %.1f ms gpu)",
+						label.c_str(), queue_error_name(feedback.error.code),
+						feedback.error.domain.UTF8String, (long)feedback.error.code,
+						(feedback.GPUEndTime - feedback.GPUStartTime) * 1000.0);
+				else if (log)
+					HUSK_INFO("%s: %.1f ms gpu", label.c_str(),
+						(feedback.GPUEndTime - feedback.GPUStartTime) * 1000.0);
+			}];
+			[m_queue commit:&ctx->command_buffer count:1 options:options];
+			[m_queue signalEvent:m_timeline value:++m_timeline_value];
+			if (s)
+				[m_queue signalEvent:s->event value:++s->counter];
+		}
+		ctx->fence = m_timeline_value;
+		return m_timeline_value;
+	}
+
+	/* ---- BackendDevice ---- */
+
+	~MetalDevice() override { cleanup(); }
+
+	const DeviceInfo& info() const override { return device_info; }
+
+	void set_program_directory(const char* path) override
+	{
+		std::string dir = path ? path : "";
+		if (!dir.empty() && std::filesystem::path(dir).is_relative())
+			dir = module_directory() + "/" + dir;
+		m_program_dir = dir;
+	}
+
+	bool compile_program(const char* name, const char* source) override
+	{
+		id<MTLLibrary> library = build_source(source);
+		if (!library) return false;
+		note_injected(name, source);
+		install_program(name, library);
+		return true;
+	}
+
+	bool load_program_il(const char* name, const void* bytes, size_t size) override
+	{
+		id<MTLLibrary> library = build_il(bytes, size);
+		if (!library) return false;
+		install_program(name, library);
+		return true;
+	}
+
+	bool has_program(const char* name) override
+	{
+		return m_programs.find(name) != m_programs.end();
+	}
+
+	bool load_program_from_directory(const char* name) override
+	{
+		return load_program_from_directory(std::string(name));
+	}
+
+	Kernel get_kernel(const char* program, const char* kernel) override
+	{
+		return get_kernel(std::string(program), std::string(kernel));
+	}
+
+	bool set_kernel_arg(Kernel kernel, unsigned arg_index, const void* data,
+	                    size_t size, size_t align) override
+	{
+		KernelRecord* record = resolve_kernel(kernel, "set_kernel_arg");
+		if (!record) return false;
+		stage_arg(*record, arg_index, nil, data, size, align);
+		return true;
+	}
+
+	bool set_mem_arg(Kernel kernel, unsigned& arg_index, Buffer mem) override
+	{
+		KernelRecord* record = resolve_kernel(kernel, "set_mem_arg");
+		if (!record) return false;
+		BufferRecord* mem_record = resolve_mem_record(mem, "set_mem_arg");
+		if (!mem_record) return false;
+		stage_arg(*record, arg_index, mem_record->buffer, nullptr, 0, 0);
+		arg_index++;
+		return true;
+	}
+
+	/* The render thread has no autorelease pool of its own, so transient
+	   Metal objects are drained per call. */
+	bool run_kernel(Kernel kernel, unsigned work_dim,
+	                const size_t* global_work_size,
+	                const size_t* local_work_size,
+	                const size_t* global_work_offset,
+	                Stream stream) override
+	{
+		KernelRecord* record = resolve_kernel(kernel, "run_kernel");
+		if (!record) return false;
+		StreamState* s = resolve_stream(stream, "run_kernel");
+		if (!s) return false;
+		if (!s->event)
+			s->event = [m_device newSharedEvent];
+
+		@autoreleasepool {
+		std::lock_guard<std::mutex> lock(m_mutex);
+		reclaim_retired();
+		DispatchContext* ctx = acquire_context();
+		residency_flush();  /* after acquire: a fresh context adds its constants buffer */
+
+		/* Cross-stream waits the caller declared. */
+		if (@available(macOS 26.0, *)) {
+			for (const auto& wait : s->pending_waits)
+				[m_queue waitForEvent:wait.first value:wait.second];
+		}
+		s->pending_waits.clear();
+
+		id<MTL4ComputeCommandEncoder> encoder = nil;
+		if (@available(macOS 26.0, *)) {
+			[ctx->command_buffer beginCommandBufferWithAllocator:ctx->allocator];
+			[ctx->command_buffer useResidencySet:m_residency];
+			encoder = [ctx->command_buffer computeCommandEncoder];
+			/* Order after every prior producer on the queue. */
+			[encoder barrierAfterQueueStages:QUEUE_PRODUCER_STAGES
+			                    beforeStages:MTLStageDispatch
+			               visibilityOptions:MTL4VisibilityOptionDevice];
+			[encoder setComputePipelineState:record->pipeline];
+			[encoder setArgumentTable:ctx->arg_table];
+		}
+
+		unsigned slot = 0;
+		std::vector<unsigned char> value_args;
+		for (const StagedArg& arg : record->args) {
+			if (arg.buffer) {
+				if (@available(macOS 26.0, *))
+					[ctx->arg_table setAddress:arg.buffer.gpuAddress atIndex:slot];
+				slot++;
+				continue;
+			}
+			const size_t align = arg.align ? arg.align
+				: arg.bytes.empty() ? 1
+				: arg.bytes.size() < 16 ? arg.bytes.size() : 16;
+			value_args.resize((value_args.size() + align - 1) / align * align, 0);
+			value_args.insert(value_args.end(), arg.bytes.begin(), arg.bytes.end());
+		}
+		if (record->zone_counters) {
+			if (@available(macOS 26.0, *))
+				[ctx->arg_table setAddress:m_zone_counters.gpuAddress atIndex:slot];
+			slot++;
+		}
+
+		uint32_t offset[4] = {};
+		for (unsigned d = 0; global_work_offset && d < work_dim; ++d)
+			offset[d] = (uint32_t)global_work_offset[d];
+		value_args.resize((value_args.size() + 15) / 16 * 16, 0);
+		value_args.insert(value_args.end(),
+			(const unsigned char*)offset, (const unsigned char*)offset + sizeof(offset));
+		if (value_args.size() > 4096) {
+			HUSK_ERROR("run_kernel: %s constants %zu exceed 4096 bytes",
+				record->name.c_str(), value_args.size());
+			return false;
+		}
+		memcpy(ctx->constants.contents, value_args.data(), value_args.size());
+		if (@available(macOS 26.0, *))
+			[ctx->arg_table setAddress:ctx->constants.gpuAddress atIndex:slot];
+
+		MTLSize grid = MTLSizeMake(
+			global_work_size[0],
+			work_dim > 1 ? global_work_size[1] : 1,
+			work_dim > 2 ? global_work_size[2] : 1);
+
+		MTLSize threadgroup;
+		if (local_work_size) {
+			threadgroup = MTLSizeMake(
+				local_work_size[0],
+				work_dim > 1 ? local_work_size[1] : 1,
+				work_dim > 2 ? local_work_size[2] : 1);
+		} else if (work_dim == 1) {
+			const NSUInteger max_threads = record->pipeline.maxTotalThreadsPerThreadgroup;
+			threadgroup = MTLSizeMake(max_threads < 256 ? max_threads : 256, 1, 1);
+		} else {
+			threadgroup = MTLSizeMake(16, 16, 1);
+		}
+
+		if (@available(macOS 26.0, *)) {
+			[encoder dispatchThreads:grid threadsPerThreadgroup:threadgroup];
+			[encoder endEncoding];
+			[ctx->command_buffer endCommandBuffer];
+		}
+		const uint64_t fence = commit_context(ctx, s, record->name);
+		if (m_profiling)
+			note_dispatch(s->event, s->counter, kernel, stream,
+				work_dim, global_work_size, global_work_offset);
+		(void)fence;
+		}
+		return true;
+	}
+
+	void note_dispatch(id<MTLSharedEvent> done, uint64_t done_value,
+	                   Kernel kernel, Stream stream, unsigned work_dim,
+	                   const size_t* global_work_size,
+	                   const size_t* global_work_offset)
+	{
+		if (m_pending.size() >= PROF_PENDING_CAP) {
+			if (!m_prof_drop_logged) {
+				HUSK_ERROR("dispatch profiling: pending cap reached, dropping oldest");
+				m_prof_drop_logged = true;
+			}
+			m_pending.pop_front();
+		}
+		size_t work_size = 1;
+		for (unsigned d = 0; d < work_dim; ++d)
+			work_size *= global_work_size[d];
+		m_pending.push_back(PendingDispatch{
+			done, done_value, m_kernel_names[kernel.id - 1].c_str(), stream.id,
+			m_prof_sequence++,
+			global_work_offset ? global_work_offset[0] : 0, work_size });
+	}
+
+	bool set_dispatch_profiling(bool enabled) override
+	{
+		m_profiling = enabled;
+		return true;
+	}
+
+	bool drain_profile_counters(unsigned* out, int count) override
+	{
+		if (!m_zone_counters || count <= 0) return false;
+		const int n = count < PROF_ZONE_COUNT ? count : PROF_ZONE_COUNT;
+		memcpy(out, m_zone_counters.contents, (size_t)n * sizeof(unsigned));
+		memset(m_zone_counters.contents, 0, PROF_ZONE_COUNT * sizeof(unsigned));
+		return true;
+	}
+
+	int drain_dispatch_records(DispatchRecord* out, int capacity) override
+	{
+		/* Metal 4 timing needs a counter heap; report completion only. */
+		int count = 0;
+		for (size_t i = 0; i < m_pending.size() && count < capacity; ) {
+			PendingDispatch& pending = m_pending[i];
+			if (pending.done.signaledValue < pending.done_value) {
+				++i;
+				continue;
+			}
+			DispatchRecord& record = out[count++];
+			record.kernel = pending.kernel;
+			record.stream = pending.stream;
+			record.sequence = pending.sequence;
+			record.work_offset = pending.work_offset;
+			record.work_size = pending.work_size;
+			record.queue_ns = 0;
+			record.start_ns = 0;
+			record.end_ns = 0;
+			m_pending.erase(m_pending.begin() + (long)i);
+		}
+		return count;
+	}
+
+	/* ---- Streams and events ---- */
+
+	StreamState* resolve_stream(Stream handle, const char* operation)
+	{
+		if (handle.id == 0)
+			return &m_default_stream;
+		const uint32_t slot = (uint32_t)(handle.id & 0xffffffffu);
+		const uint32_t generation = (uint32_t)(handle.id >> 32);
+		if (slot == 0 || slot > m_streams.size() ||
+		    !m_streams[slot - 1].alive || m_streams[slot - 1].generation != generation) {
+			HUSK_ERROR("%s: invalid stream handle %llu",
+				operation, (unsigned long long)handle.id);
+			return nullptr;
+		}
+		return &m_streams[slot - 1];
+	}
+
+	EventRecord* resolve_event_record(Event handle, const char* operation)
+	{
+		const uint32_t slot = (uint32_t)(handle.id & 0xffffffffu);
+		const uint32_t generation = (uint32_t)(handle.id >> 32);
+		if (slot == 0 || slot > m_events.size() ||
+		    !m_events[slot - 1].alive || m_events[slot - 1].generation != generation) {
+			HUSK_ERROR("%s: invalid event handle %llu",
+				operation, (unsigned long long)handle.id);
+			return nullptr;
+		}
+		return &m_events[slot - 1];
+	}
+
+	void wait_shared_event(id<MTLSharedEvent> event, uint64_t value)
+	{
+		if (!event || event.signaledValue >= value)
+			return;
+		bool signalled = false;
+		if (@available(macOS 12.0, *))
+			signalled = [event waitUntilSignaledValue:value timeoutMS:wait_ms()];
+		if (!signalled) {
+			HUSK_ERROR("device work did not complete within %d ms "
+				"(faulted or wedged queue) — forcing the event", wait_ms());
+			event.signaledValue = value;
+		}
+	}
+
+	Stream create_stream() override
+	{
+		uint32_t slot;
+		if (!m_free_stream_slots.empty()) {
+			slot = m_free_stream_slots.back();
+			m_free_stream_slots.pop_back();
+		} else {
+			m_streams.push_back(StreamState{});
+			slot = (uint32_t)m_streams.size() - 1;
+		}
+		m_streams[slot].alive = true;
+		m_streams[slot].counter = 0;
+		m_streams[slot].event = nil;
+		m_streams[slot].pending_waits.clear();
+		return { ((uint64_t)m_streams[slot].generation << 32) | (uint64_t)(slot + 1) };
+	}
+
+	void release_stream(Stream stream) override
+	{
+		if (!stream) return;
+		StreamState* s = resolve_stream(stream, "release_stream");
+		if (!s) return;
+		wait_shared_event(s->event, s->counter);
+		s->alive = false;
+		s->event = nil;
+		s->pending_waits.clear();
+		s->generation++;
+		m_free_stream_slots.push_back((uint32_t)(stream.id & 0xffffffffu) - 1);
+	}
+
+	Event record_event(Stream stream) override
+	{
+		StreamState* s = resolve_stream(stream, "record_event");
+		if (!s) return {};
+		uint32_t slot;
+		if (!m_free_event_slots.empty()) {
+			slot = m_free_event_slots.back();
+			m_free_event_slots.pop_back();
+		} else {
+			m_events.push_back(EventRecord{});
+			slot = (uint32_t)m_events.size() - 1;
+		}
+		m_events[slot].alive = true;
+		m_events[slot].event = s->event;
+		m_events[slot].value = s->counter;
+		return { ((uint64_t)m_events[slot].generation << 32) | (uint64_t)(slot + 1) };
+	}
+
+	bool wait_event(Stream stream, Event event) override
+	{
+		StreamState* s = resolve_stream(stream, "wait_event");
+		if (!s) return false;
+		EventRecord* record = resolve_event_record(event, "wait_event");
+		if (!record) return false;
+		if (record->event && record->event.signaledValue < record->value)
+			s->pending_waits.emplace_back(record->event, record->value);
+		return true;
+	}
+
+	bool event_complete(Event event) override
+	{
+		EventRecord* record = resolve_event_record(event, "event_complete");
+		if (!record) return true;
+		return !record->event || record->event.signaledValue >= record->value;
+	}
+
+	void release_event(Event event) override
+	{
+		if (!event) return;
+		EventRecord* record = resolve_event_record(event, "release_event");
+		if (!record) return;
+		record->alive = false;
+		record->event = nil;
+		record->generation++;
+		m_free_event_slots.push_back((uint32_t)(event.id & 0xffffffffu) - 1);
+	}
+
+	void finish_stream(Stream stream) override
+	{
+		StreamState* s = resolve_stream(stream, "finish_stream");
+		if (!s) return;
+		wait_shared_event(s->event, s->counter);
+	}
+
+	/* ---- Buffers ---- */
+
+	Buffer store_mem(id<MTLBuffer> buffer, size_t size, SparseMapping* sparse = nullptr)
+	{
+		uint32_t slot;
+		if (!m_free_mem_slots.empty()) {
+			slot = m_free_mem_slots.back();
+			m_free_mem_slots.pop_back();
+			m_mems[slot].buffer = buffer;
+			m_mems[slot].size = size;
+		} else {
+			m_mems.push_back(BufferRecord{ buffer, size, 0, nullptr });
+			slot = (uint32_t)m_mems.size() - 1;
+		}
+		m_mems[slot].sparse.reset(sparse);
+		m_total_allocated += m_mems[slot].held();
+		residency_add(buffer);
+		return { ((uint64_t)m_mems[slot].generation << 32) | (uint64_t)(slot + 1) };
+	}
+
+	BufferRecord* resolve_mem_record(Buffer handle, const char* operation)
+	{
+		const uint32_t slot = (uint32_t)(handle.id & 0xffffffffu);
+		const uint32_t generation = (uint32_t)(handle.id >> 32);
+		if (slot == 0 || slot > m_mems.size() ||
+		    !m_mems[slot - 1].buffer || m_mems[slot - 1].generation != generation) {
+			HUSK_ERROR("%s: invalid buffer handle %llu",
+				operation, (unsigned long long)handle.id);
+			return nullptr;
+		}
+		return &m_mems[slot - 1];
+	}
+
+	Buffer create_buffer(size_t size, MemFlag flags) override
+	{
+		(void)flags;  /* shared storage serves every access pattern */
+		id<MTLBuffer> buffer = [m_device
+			newBufferWithLength:size options:MTLResourceStorageModeShared];
+		if (!buffer) {
+			HUSK_ERROR("create_buffer: allocation of %llu bytes failed",
+				(unsigned long long)size);
+			return {};
+		}
+		/* Shared buffers page in lazily; taking those faults on the GPU
+		   stalls the queue, so touch the pages from the CPU up front —
+		   before publishing the handle, so no lock is held over the memset. */
+		memset(buffer.contents, 0, size);
+		std::lock_guard<std::mutex> lock(m_mutex);
+		return store_mem(buffer, size);
+	}
+
+	Buffer write_buffer(const void* data, size_t size, MemFlag flags) override
+	{
+		const Buffer handle = create_buffer(size, flags);
+		if (!handle) return {};
+		std::lock_guard<std::mutex> lock(m_mutex);
+		memcpy(resolve_mem_record(handle, "write_buffer")->buffer.contents, data, size);
+		return handle;
+	}
+
+	void read_buffer(Buffer mem, void* data, size_t size) override
+	{
+		id<MTLBuffer> buffer = nil;
+		bool is_sparse = false;
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			BufferRecord* record = resolve_mem_record(mem, "read_buffer");
+			if (!record) return;
+			buffer = record->buffer;
+			is_sparse = record->sparse != nullptr;
+		}
+		/* Shared storage: the bytes are host-visible once the default
+		   stream's work has landed. Wait with no lock held. */
+		wait_shared_event(m_default_stream.event, m_default_stream.counter);
+		if (is_sparse) {
+			read_sparse(buffer, data, size);
+			return;
+		}
+		memcpy(data, buffer.contents, size);
+	}
+
+	/* Encode a copy or fill on its own command buffer, ordered after prior
+	   producers. Returns the timeline value the copy completes at. */
+	uint64_t encode_blit(void (^body)(id<MTL4ComputeCommandEncoder>))
+	{
+		reclaim_retired();
+		DispatchContext* ctx = acquire_context();
+		residency_flush();
+		if (@available(macOS 26.0, *)) {
+			[ctx->command_buffer beginCommandBufferWithAllocator:ctx->allocator];
+			[ctx->command_buffer useResidencySet:m_residency];
+			id<MTL4ComputeCommandEncoder> encoder = [ctx->command_buffer computeCommandEncoder];
+			[encoder barrierAfterQueueStages:QUEUE_PRODUCER_STAGES
+			                    beforeStages:MTLStageBlit
+			               visibilityOptions:MTL4VisibilityOptionDevice];
+			body(encoder);
+			[encoder endEncoding];
+			[ctx->command_buffer endCommandBuffer];
+		}
+		return commit_context(ctx, nullptr, "blit");
+	}
+
+	void read_sparse(id<MTLBuffer> src, void* data, size_t size)
+	{
+		@autoreleasepool {
+		id<MTLBuffer> staging = [m_device newBufferWithLength:size
+			options:MTLResourceStorageModeShared];
+		uint64_t fence;
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			residency_add(staging);
+			fence = encode_blit(^(id<MTL4ComputeCommandEncoder> enc) {
+				[enc copyFromBuffer:src sourceOffset:0 toBuffer:staging
+				        destinationOffset:0 size:size];
+			});
+		}
+		wait_shared_event(m_timeline, fence);
+		memcpy(data, staging.contents, size);
+		std::lock_guard<std::mutex> lock(m_mutex);
+		residency_remove(staging);
+		}
+	}
+
+	bool update_buffer(Buffer mem, const void* data, size_t size, size_t offset) override
+	{
+		if (!update_buffer_async(mem, data, size, offset))
+			return false;
+		finish_transfers();
+		return true;
+	}
+
+	bool update_buffer_async(Buffer mem, const void* data, size_t size, size_t offset) override
+	{
+		id<MTLBuffer> dst = nil;
+		bool is_sparse = false;
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			BufferRecord* record = resolve_mem_record(mem, "update_buffer_async");
+			if (!record) return false;
+			dst = record->buffer;
+			is_sparse = record->sparse != nullptr;
+		}
+		if (!is_sparse) {
+			/* Shared storage: order behind prior work, then write on the
+			   host with no lock held. */
+			finish_transfers();
+			memcpy((unsigned char*)dst.contents + offset, data, size);
+			return true;
+		}
+		@autoreleasepool {
+		id<MTLBuffer> staging = [m_device newBufferWithBytes:data length:size
+			options:MTLResourceStorageModeShared];
+		std::lock_guard<std::mutex> lock(m_mutex);
+		residency_add(staging);
+		encode_blit(^(id<MTL4ComputeCommandEncoder> enc) {
+			[enc copyFromBuffer:staging sourceOffset:0 toBuffer:dst
+			        destinationOffset:offset size:size];
+		});
+		/* The staging buffer must outlive the copy; retire it. */
+		m_retired.push_back(RetiredBuffer{ staging, m_timeline_value });
+		}
+		return true;
+	}
+
+	bool copy_buffer(Buffer src, Buffer dst, size_t size,
+	                 size_t src_offset, size_t dst_offset) override
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		BufferRecord* src_record = resolve_mem_record(src, "copy_buffer");
+		BufferRecord* dst_record = resolve_mem_record(dst, "copy_buffer");
+		if (!src_record || !dst_record) return false;
+		id<MTLBuffer> s = src_record->buffer;
+		id<MTLBuffer> d = dst_record->buffer;
+		encode_blit(^(id<MTL4ComputeCommandEncoder> enc) {
+			[enc copyFromBuffer:s sourceOffset:src_offset toBuffer:d
+			        destinationOffset:dst_offset size:size];
+		});
+		return true;
+	}
+
+	bool zero_buffer(Buffer mem, size_t size, size_t offset) override
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		BufferRecord* record = resolve_mem_record(mem, "zero_buffer");
+		if (!record) return false;
+		id<MTLBuffer> b = record->buffer;
+		encode_blit(^(id<MTL4ComputeCommandEncoder> enc) {
+			[enc fillBuffer:b range:NSMakeRange(offset, size) value:0];
+		});
+		return true;
+	}
+
+	void release_buffer(Buffer mem) override
+	{
+		if (!mem) return;
+		std::lock_guard<std::mutex> lock(m_mutex);
+		BufferRecord* record = resolve_mem_record(mem, "release_buffer");
+		if (!record) return;
+		if (record->sparse) {
+			for (size_t i = 0; i < record->sparse->committed.size(); ++i)
+				if (record->sparse->committed[i])
+					unmap_chunk(*record, i);
+			release_empty_slabs();
+		}
+		/* GPU work committed before now may still read it; it leaves the
+		   residency set and is freed once the timeline passes. */
+		m_retired.push_back(RetiredBuffer{ record->buffer, m_timeline_value });
+		m_total_allocated -= record->held();
+		record->buffer = nil;
+		record->size = 0;
+		record->sparse.reset();
+		record->generation++;
+		m_free_mem_slots.push_back((uint32_t)(mem.id & 0xffffffffu) - 1);
+	}
+
+	size_t total_allocated() const override { return m_total_allocated; }
+
+	/* ---- Sparse buffers ---- */
+
+	Buffer reserve_buffer(size_t size, MemFlag flags) override
+	{
+		(void)flags;
+		if (device_info.sparse_chunk_bytes == 0) {
+			HUSK_ERROR("reserve_buffer: placement sparse buffers need Metal 4");
+			return {};
+		}
+		id<MTLBuffer> buffer = nil;
+		if (@available(macOS 26.0, *))
+			buffer = [m_device newBufferWithLength:size
+			                               options:MTLResourceStorageModePrivate
+			               placementSparsePageSize:SPARSE_PAGE];
+		if (!buffer) {
+			HUSK_ERROR("reserve_buffer: reservation of %llu bytes failed",
+				(unsigned long long)size);
+			return {};
+		}
+		return store_mem(buffer, size, new SparseMapping(size));
+	}
+
+	BufferRecord* resolve_sparse(Buffer mem, size_t offset, size_t size,
+	                             size_t* first, size_t* end, const char* operation)
+	{
+		BufferRecord* record = resolve_mem_record(mem, operation);
+		if (!record) return nullptr;
+		if (!record->sparse) {
+			HUSK_ERROR("%s: buffer is not sparse", operation);
+			return nullptr;
+		}
+		if (!record->sparse->range(offset, size, first, end)) {
+			HUSK_ERROR("%s: range [%zu, +%zu) outside the reservation", operation, offset, size);
+			return nullptr;
+		}
+		return record;
+	}
+
+	/* A free slot, allocating a new slab when every slab is full. */
+	bool acquire_slot(uint32_t* slab_index, uint32_t* slot)
+	{
+		const size_t slots = SPARSE_SLAB_BYTES / SPARSE_CHUNK_BYTES;
+		for (size_t s = 0; s < m_slabs.size(); ++s) {
+			SparseSlab& slab = m_slabs[s];
+			if (!slab.heap || slab.used_count == slots)
+				continue;
+			for (size_t i = 0; i < slots; ++i) {
+				if (slab.used[i]) continue;
+				*slab_index = (uint32_t)s;
+				*slot = (uint32_t)i;
+				return true;
+			}
+		}
+		id<MTLHeap> heap = nil;
+		if (@available(macOS 26.0, *)) {
+			MTLHeapDescriptor* desc = [MTLHeapDescriptor new];
+			desc.type = MTLHeapTypePlacement;
+			desc.size = SPARSE_SLAB_BYTES;
+			desc.storageMode = MTLStorageModePrivate;
+			desc.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+			desc.sparsePageSize = SPARSE_PAGE;
+			desc.maxCompatiblePlacementSparsePageSize = SPARSE_PAGE;
+			heap = [m_device newHeapWithDescriptor:desc];
+		}
+		if (!heap) {
+			HUSK_ERROR("commit_buffer: slab allocation of %zu MB failed", SPARSE_SLAB_BYTES >> 20);
+			return false;
+		}
+		residency_add(heap);
+		size_t s = 0;
+		while (s < m_slabs.size() && m_slabs[s].heap) s++;
+		if (s == m_slabs.size())
+			m_slabs.push_back(SparseSlab{});
+		m_slabs[s].heap = heap;
+		m_slabs[s].used.assign(slots, 0);
+		m_slabs[s].used_count = 0;
+		m_total_allocated += SPARSE_SLAB_BYTES;
+		*slab_index = (uint32_t)s;
+		*slot = 0;
+		return true;
+	}
+
+	void map_chunk(BufferRecord& record, size_t i, uint32_t slab_index, uint32_t slot)
+	{
+		SparseSlab& slab = m_slabs[slab_index];
+		const size_t tiles = SPARSE_CHUNK_BYTES / m_tile_bytes;
+		if (@available(macOS 26.0, *)) {
+			MTL4UpdateSparseBufferMappingOperation op;
+			op.mode = MTLSparseTextureMappingModeMap;
+			op.bufferRange = NSMakeRange(i * tiles, tiles);
+			op.heapOffset = (size_t)slot * tiles;
+			[m_queue updateBufferMappings:record.buffer heap:slab.heap operations:&op count:1];
+		}
+		slab.used[slot] = 1;
+		slab.used_count++;
+		record.sparse->committed[i] = 1;
+		record.sparse->slab[i] = slab_index;
+		record.sparse->slot[i] = slot;
+	}
+
+	void unmap_chunk(BufferRecord& record, size_t i)
+	{
+		SparseSlab& slab = m_slabs[record.sparse->slab[i]];
+		const size_t tiles = SPARSE_CHUNK_BYTES / m_tile_bytes;
+		if (@available(macOS 26.0, *)) {
+			MTL4UpdateSparseBufferMappingOperation op;
+			op.mode = MTLSparseTextureMappingModeUnmap;
+			op.bufferRange = NSMakeRange(i * tiles, tiles);
+			op.heapOffset = 0;
+			[m_queue updateBufferMappings:record.buffer heap:nil operations:&op count:1];
+		}
+		slab.used[record.sparse->slot[i]] = 0;
+		slab.used_count--;
+		record.sparse->committed[i] = 0;
+	}
+
+	/* Free slabs whose chunks are all unmapped; the heap is retired so any
+	   mapping still referencing it drains first. */
+	void release_empty_slabs()
+	{
+		for (SparseSlab& slab : m_slabs) {
+			if (!slab.heap || slab.used_count > 0)
+				continue;
+			residency_remove(slab.heap);
+			slab.heap = nil;
+			m_total_allocated -= SPARSE_SLAB_BYTES;
+		}
+	}
+
+	bool commit_buffer(Buffer mem, size_t offset, size_t size) override
+	{
+		size_t first, end;
+		std::lock_guard<std::mutex> lock(m_mutex);
+		BufferRecord* record = resolve_sparse(mem, offset, size, &first, &end, "commit_buffer");
+		if (!record) return false;
+		bool ok = true;
+		for (size_t i = first; ok && i < end; ++i) {
+			if (record->sparse->committed[i])
+				continue;
+			uint32_t slab_index, slot;
+			ok = acquire_slot(&slab_index, &slot);
+			if (ok)
+				map_chunk(*record, i, slab_index, slot);
+		}
+		return ok;
+	}
+
+	bool decommit_buffer(Buffer mem, size_t offset, size_t size) override
+	{
+		size_t first, end;
+		std::lock_guard<std::mutex> lock(m_mutex);
+		BufferRecord* record = resolve_sparse(mem, offset, size, &first, &end, "decommit_buffer");
+		if (!record) return false;
+		for (size_t i = first; i < end; ++i)
+			if (record->sparse->committed[i])
+				unmap_chunk(*record, i);
+		release_empty_slabs();
+		return true;
+	}
+
+	size_t committed_bytes(Buffer mem) override
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		BufferRecord* record = resolve_mem_record(mem, "committed_bytes");
+		return record && record->sparse ? record->sparse->committed_bytes() : 0;
+	}
+
+	/* ---- Completion ---- */
+
+	void flush() override { /* commits are immediate */ }
+
+	/* Snapshot the timeline under the lock, wait with it released so a
+	   worker's commit is never blocked behind a frame-thread wait. */
+	uint64_t timeline_target()
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		return m_timeline_value;
+	}
+
+	void finish() override
+	{
+		wait_shared_event(m_timeline, timeline_target());
+		std::lock_guard<std::mutex> lock(m_mutex);
+		reclaim_retired();
+	}
+
+	void finish_transfers() override
+	{
+		wait_shared_event(m_timeline, timeline_target());
+	}
+};
+
+} /* anonymous namespace */
+
+/* ---- Factory ---- */
+
+BackendDevice* metal_create_device(int index)
+{
+	EnumeratedDevices& found = enumerated();
+	if (index < 0 || index >= (int)found.devices.size()) {
+		HUSK_ERROR("metal_create_device: invalid index %d", index);
+		return nullptr;
+	}
+	MetalDevice* device = new MetalDevice();
+	device->device_info = found.infos[(size_t)index];
+	if (!device->initialize(found.devices[(size_t)index])) {
+		delete device;
+		return nullptr;
+	}
+	return device;
+}
+
+} /* namespace husk */

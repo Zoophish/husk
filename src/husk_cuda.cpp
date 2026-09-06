@@ -5,6 +5,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -58,6 +59,36 @@ enum {
 	CU_EVENT_DISABLE_TIMING = 2,
 
 	CU_STREAM_NON_BLOCKING = 1,
+
+	CU_MEM_ALLOCATION_TYPE_PINNED = 1,
+	CU_MEM_LOCATION_TYPE_DEVICE = 1,
+	CU_MEM_ACCESS_FLAGS_PROT_READWRITE = 3,
+	CU_MEM_ALLOC_GRANULARITY_MINIMUM = 0,
+};
+
+typedef unsigned long long CUmemGenericAllocationHandle;
+
+struct CUmemLocation {
+	int type;
+	int id;
+};
+
+struct CUmemAllocationProp {
+	int type;
+	int requestedHandleTypes;
+	CUmemLocation location;
+	void* win32HandleMetaData;
+	struct {
+		unsigned char compressionType;
+		unsigned char gpuDirectRDMACapable;
+		unsigned short usage;
+		unsigned char reserved[4];
+	} allocFlags;
+};
+
+struct CUmemAccessDesc {
+	CUmemLocation location;
+	int flags;
 };
 
 struct DriverApi {
@@ -106,7 +137,23 @@ struct DriverApi {
 	CUresult (*cuMemcpyDtoDAsync)(CUdeviceptr dst, CUdeviceptr src, size_t bytes, CUstream stream);
 	CUresult (*cuMemsetD8Async)(CUdeviceptr ptr, unsigned char value, size_t bytes, CUstream stream);
 
+	/* Virtual memory management (CUDA 10.2+); optional. */
+	CUresult (*cuMemGetAllocationGranularity)(size_t* granularity,
+	                                          const CUmemAllocationProp* prop, int option);
+	CUresult (*cuMemAddressReserve)(CUdeviceptr* ptr, size_t size, size_t alignment,
+	                                CUdeviceptr addr, unsigned long long flags);
+	CUresult (*cuMemAddressFree)(CUdeviceptr ptr, size_t size);
+	CUresult (*cuMemCreate)(CUmemGenericAllocationHandle* handle, size_t size,
+	                        const CUmemAllocationProp* prop, unsigned long long flags);
+	CUresult (*cuMemRelease)(CUmemGenericAllocationHandle handle);
+	CUresult (*cuMemMap)(CUdeviceptr ptr, size_t size, size_t offset,
+	                     CUmemGenericAllocationHandle handle, unsigned long long flags);
+	CUresult (*cuMemUnmap)(CUdeviceptr ptr, size_t size);
+	CUresult (*cuMemSetAccess)(CUdeviceptr ptr, size_t size,
+	                           const CUmemAccessDesc* desc, size_t count);
+
 	bool loaded = false;
+	bool vmm = false;
 };
 
 static void* load_library(const char* const* names, int count)
@@ -187,7 +234,49 @@ static DriverApi load_driver()
 		return DriverApi{};
 	}
 	api.loaded = true;
+
+	bool vmm = true;
+	auto load_vmm = [&](auto& fn, const char* name) {
+		*(void**)&fn = load_symbol(lib, name);
+		vmm = vmm && fn != nullptr;
+	};
+	load_vmm(api.cuMemGetAllocationGranularity, "cuMemGetAllocationGranularity");
+	load_vmm(api.cuMemAddressReserve, "cuMemAddressReserve");
+	load_vmm(api.cuMemAddressFree, "cuMemAddressFree");
+	load_vmm(api.cuMemCreate, "cuMemCreate");
+	load_vmm(api.cuMemRelease, "cuMemRelease");
+	load_vmm(api.cuMemMap, "cuMemMap");
+	load_vmm(api.cuMemUnmap, "cuMemUnmap");
+	load_vmm(api.cuMemSetAccess, "cuMemSetAccess");
+	api.vmm = vmm;
 	return api;
+}
+
+static DriverApi& driver();
+
+/* Allocation properties of device-local sparse chunks. */
+static CUmemAllocationProp sparse_prop(CUdevice device)
+{
+	CUmemAllocationProp prop = {};
+	prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+	prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+	prop.location.id = device;
+	return prop;
+}
+
+/* Commit granularity; 0 without virtual memory management. */
+static size_t sparse_chunk_bytes(CUdevice device)
+{
+	if (!driver().vmm)
+		return 0;
+	size_t granularity = 0;
+	const CUmemAllocationProp prop = sparse_prop(device);
+	if (driver().cuMemGetAllocationGranularity(&granularity, &prop,
+	        CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || granularity == 0)
+		return 0;
+	const size_t floor = 2u << 20;
+	return granularity >= floor ? granularity
+		: (floor + granularity - 1) / granularity * granularity;
 }
 
 static DriverApi& driver()
@@ -394,6 +483,7 @@ void cuda_enumerate(std::vector<DeviceInfo>& infos)
 		info.can_compile_source = nvrtc_ready();
 		info.supports_il = true;
 		info.unified_memory = integrated != 0;
+		info.sparse_chunk_bytes = sparse_chunk_bytes(device);
 
 		infos.push_back(info);
 	}
@@ -403,10 +493,52 @@ void cuda_enumerate(std::vector<DeviceInfo>& infos)
 
 namespace {
 
+/* Commit state of a sparse buffer and, per chunk, the physical
+   allocation mapped behind it. */
+struct SparseChunks {
+	size_t chunk;
+	size_t reserved;
+	std::vector<uint8_t> committed;
+	std::vector<CUmemGenericAllocationHandle> handles;
+
+	SparseChunks(size_t chunk_bytes, size_t reserved_bytes)
+		: chunk(chunk_bytes), reserved(reserved_bytes),
+		  committed((reserved_bytes + chunk_bytes - 1) / chunk_bytes, 0),
+		  handles(committed.size(), 0) {}
+
+	size_t bytes(size_t i) const
+	{
+		const size_t start = i * chunk;
+		return reserved - start < chunk ? reserved - start : chunk;
+	}
+
+	size_t committed_bytes() const
+	{
+		size_t total = 0;
+		for (size_t i = 0; i < committed.size(); ++i)
+			if (committed[i]) total += bytes(i);
+		return total;
+	}
+
+	/* Chunk indices covering [offset, offset + size); false outside the reservation. */
+	bool range(size_t offset, size_t size, size_t* first, size_t* end) const
+	{
+		if (size == 0 || offset > reserved || size > reserved - offset)
+			return false;
+		*first = offset / chunk;
+		*end = (offset + size + chunk - 1) / chunk;
+		return true;
+	}
+};
+
 struct DeviceMemRecord {
 	CUdeviceptr ptr;
 	size_t size;
 	uint32_t generation;
+	std::unique_ptr<SparseChunks> sparse;  /* null for ordinary buffers */
+
+	/* Bytes counted in total_allocated. */
+	size_t held() const { return sparse ? sparse->committed_bytes() : size; }
 };
 
 /* cuLaunchKernel takes one pointer per argument, so set_* calls stage
@@ -545,9 +677,18 @@ public:
 		for (StreamRecord& record : m_streams)
 			if (record.alive)
 				cu.cuStreamDestroy(record.stream);
-		for (DeviceMemRecord& record : m_mems)
-			if (record.ptr)
+		for (DeviceMemRecord& record : m_mems) {
+			if (!record.ptr)
+				continue;
+			if (record.sparse) {
+				for (size_t i = 0; i < record.sparse->committed.size(); ++i)
+					if (record.sparse->committed[i])
+						unmap_chunk(record, i);
+				cu.cuMemAddressFree(record.ptr, record.size);
+			} else {
 				cu.cuMemFree(record.ptr);
+			}
+		}
 		if (m_zone_counters)
 			cu.cuMemFree(m_zone_counters);
 		for (auto& entry : m_modules)
@@ -651,34 +792,19 @@ public:
 			HUSK_ERROR("program '%s' is not loaded and no program directory is set", name);
 			return false;
 		}
-		namespace fs = std::filesystem;
 		const std::string stem = m_program_dir + "/" + std::string(name);
-		const std::string cu_path = stem + ".cu";
-		const std::string ptx_path = stem + ".ptx";
 
-		/* A .ptx beside a .cu is a compile cache from a previous run,
-		   current while newer than the source; alone it is an offline
-		   translation. Mirrors the OpenCL backend's .bin cache. */
-		std::error_code ec;
-		bool ptx_current = fs::exists(ptx_path, ec);
-		if (ptx_current && fs::exists(cu_path, ec)) {
-			const fs::file_time_type pt = fs::last_write_time(ptx_path, ec);
-			const fs::file_time_type ct = fs::last_write_time(cu_path, ec);
-			ptx_current = !ec && ct <= pt;
-		}
-		if (ptx_current) {
-			const std::string image = read_file_string(ptx_path);
-			if (!image.empty()) {
-				current();
-				if (build_il(name, image.data(), image.size())) {
-					HUSK_INFO("loaded program: %s", name);
-					return true;
-				}
+		if (file_is_current(stem + ".ptx", stem + ".cu")) {
+			const std::string image = read_file_string(stem + ".ptx");
+			current();
+			if (!image.empty() && build_il(name, image.data(), image.size())) {
+				HUSK_INFO("loaded program: %s", name);
+				return true;
 			}
 		}
 #ifdef HUSK_CUDA_NVRTC
 		if (nvrtc_ready()) {
-			const std::string source = read_file_string(cu_path);
+			const std::string source = read_file_string(stem + ".cu");
 			if (!source.empty()) {
 				const std::string ptx =
 					nvrtc_compile(name, source.c_str(), m_cc_major, m_cc_minor);
@@ -687,7 +813,7 @@ public:
 				current();
 				if (!build_il(name, ptx.data(), ptx.size()))
 					return false;
-				std::ofstream(ptx_path, std::ios::binary)
+				std::ofstream(stem + ".ptx", std::ios::binary)
 					.write(ptx.data(), (std::streamsize)ptx.size());
 				HUSK_INFO("compiled and cached program: %s", name);
 				return true;
@@ -804,7 +930,7 @@ public:
 
 	/* ---- Handle tables ---- */
 
-	Buffer store_mem(CUdeviceptr ptr, size_t size)
+	Buffer store_mem(CUdeviceptr ptr, size_t size, SparseChunks* sparse = nullptr)
 	{
 		uint32_t slot;
 		if (!m_free_mem_slots.empty()) {
@@ -813,10 +939,11 @@ public:
 			m_mems[slot].ptr = ptr;
 			m_mems[slot].size = size;
 		} else {
-			m_mems.push_back(DeviceMemRecord{ ptr, size, 0 });
+			m_mems.push_back(DeviceMemRecord{ ptr, size, 0, nullptr });
 			slot = (uint32_t)m_mems.size() - 1;
 		}
-		m_total_allocated += size;
+		m_mems[slot].sparse.reset(sparse);
+		m_total_allocated += m_mems[slot].held();
 		return { make_handle(slot, m_mems[slot].generation) };
 	}
 
@@ -1228,12 +1355,127 @@ public:
 		DeviceMemRecord* record = resolve_mem_record(mem, "release_buffer");
 		if (!record) return;
 		current();
-		driver().cuMemFree(record->ptr);
-		m_total_allocated -= record->size;
+		m_total_allocated -= record->held();
+		if (record->sparse) {
+			for (size_t i = 0; i < record->sparse->committed.size(); ++i)
+				if (record->sparse->committed[i])
+					unmap_chunk(*record, i);
+			driver().cuMemAddressFree(record->ptr, record->size);
+		} else {
+			driver().cuMemFree(record->ptr);
+		}
 		record->ptr = 0;
 		record->size = 0;
+		record->sparse.reset();
 		record->generation++;
 		m_free_mem_slots.push_back(handle_slot(mem.id));
+	}
+
+	/* ---- Sparse buffers ---- */
+
+	Buffer reserve_buffer(size_t size, MemFlag flags) override
+	{
+		(void)flags;
+		const size_t chunk = device_info.sparse_chunk_bytes;
+		if (chunk == 0) {
+			HUSK_ERROR("reserve_buffer: driver has no virtual memory management");
+			return {};
+		}
+		current();
+		const size_t range = (size + chunk - 1) / chunk * chunk;
+		CUdeviceptr ptr = 0;
+		if (!cu_check(driver().cuMemAddressReserve(&ptr, range, 0, 0, 0), "reserve_buffer"))
+			return {};
+		return store_mem(ptr, range, new SparseChunks(chunk, size));
+	}
+
+	/* Sparse record and the chunk range of [offset, offset + size). */
+	DeviceMemRecord* resolve_sparse(Buffer mem, size_t offset, size_t size,
+	                                size_t* first, size_t* end, const char* operation)
+	{
+		DeviceMemRecord* record = resolve_mem_record(mem, operation);
+		if (!record) return nullptr;
+		if (!record->sparse) {
+			HUSK_ERROR("%s: buffer is not sparse", operation);
+			return nullptr;
+		}
+		if (!record->sparse->range(offset, size, first, end)) {
+			HUSK_ERROR("%s: range [%zu, +%zu) outside the reservation", operation, offset, size);
+			return nullptr;
+		}
+		return record;
+	}
+
+	bool map_chunk(DeviceMemRecord& record, size_t i)
+	{
+		DriverApi& cu = driver();
+		SparseChunks& sparse = *record.sparse;
+		const CUmemAllocationProp prop = sparse_prop(m_device);
+		const CUdeviceptr ptr = record.ptr + i * sparse.chunk;
+		CUmemGenericAllocationHandle handle = 0;
+		if (!cu_check(cu.cuMemCreate(&handle, sparse.chunk, &prop, 0), "commit_buffer"))
+			return false;
+		if (!cu_check(cu.cuMemMap(ptr, sparse.chunk, 0, handle, 0), "commit_buffer")) {
+			cu.cuMemRelease(handle);
+			return false;
+		}
+		CUmemAccessDesc access = {};
+		access.location = prop.location;
+		access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+		if (!cu_check(cu.cuMemSetAccess(ptr, sparse.chunk, &access, 1), "commit_buffer")) {
+			cu.cuMemUnmap(ptr, sparse.chunk);
+			cu.cuMemRelease(handle);
+			return false;
+		}
+		sparse.handles[i] = handle;
+		sparse.committed[i] = 1;
+		return true;
+	}
+
+	void unmap_chunk(DeviceMemRecord& record, size_t i)
+	{
+		SparseChunks& sparse = *record.sparse;
+		driver().cuMemUnmap(record.ptr + i * sparse.chunk, sparse.chunk);
+		driver().cuMemRelease(sparse.handles[i]);
+		sparse.handles[i] = 0;
+		sparse.committed[i] = 0;
+	}
+
+	bool commit_buffer(Buffer mem, size_t offset, size_t size) override
+	{
+		size_t first, end;
+		DeviceMemRecord* record = resolve_sparse(mem, offset, size, &first, &end, "commit_buffer");
+		if (!record) return false;
+		current();
+		for (size_t i = first; i < end; ++i) {
+			if (record->sparse->committed[i])
+				continue;
+			if (!map_chunk(*record, i))
+				return false;
+			m_total_allocated += record->sparse->bytes(i);
+		}
+		return true;
+	}
+
+	bool decommit_buffer(Buffer mem, size_t offset, size_t size) override
+	{
+		size_t first, end;
+		DeviceMemRecord* record = resolve_sparse(mem, offset, size, &first, &end, "decommit_buffer");
+		if (!record) return false;
+		current();
+		for (size_t i = first; i < end; ++i) {
+			if (!record->sparse->committed[i])
+				continue;
+			m_total_allocated -= record->sparse->bytes(i);
+			unmap_chunk(*record, i);
+		}
+		return true;
+	}
+
+	size_t committed_bytes(Buffer mem) override
+	{
+		DeviceMemRecord* record = resolve_mem_record(mem, "committed_bytes");
+		return record && record->sparse ? record->sparse->committed_bytes() : 0;
 	}
 
 	size_t total_allocated() const override

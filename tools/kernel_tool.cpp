@@ -3,9 +3,15 @@
    rewrites __kernel entry signatures where the target needs it, and
    emits plain text or an embeddable byte array.
 
-   kernel_tool <input.cl> [-I <dir>]... [--native <dir>]...
+   __kernel_rt marks an entry that traces rays through the rt
+   extension. Every target but CUDA reads it as __kernel; CUDA emits
+   it as an OptiX raygen program (see rewrite_entries_cuda).
+
+   kernel_tool <input.cl> [-I <dir>]... [--native <dir>]... [--compat <file>]...
                --lang <opencl|msl|cuda> (--name <symbol> | --text)
                -o <output>
+
+   Extra compatibility headers go ahead of the target's own, in order.
 
    Native roots hold the target language's replacements for portable
    includes, mirroring the include tree: "rt/query.cl" resolves to
@@ -123,33 +129,115 @@ static const char* PROF_DEFINES =
 	"#define HUSK_PROF 1\n"
 	"#define HUSK_PROF_ADD(zone, count) atomic_add(&__husk_prof[(zone)], (uint)(count))\n";
 
-/* Append a parameter to every __kernel signature (prototypes included,
-   so declarations stay consistent). */
-static std::string append_entry_param(const std::string& source, const std::string& decl)
+/* The entry keyword at pos, "__kernel" or "__kernel_rt" as a whole
+   token; 0 when pos holds neither. */
+static size_t entry_keyword(const std::string& s, size_t pos, bool* rt)
 {
 	const auto ident = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
-	std::string out = source;
-	size_t pos = 0;
-	while ((pos = out.find("__kernel", pos)) != std::string::npos) {
-		const size_t end = pos + 8;
-		if ((pos > 0 && ident(out[pos - 1])) || (end < out.size() && ident(out[end]))) {
-			pos = end;
-			continue;
+	if (s.compare(pos, 8, "__kernel") != 0 || (pos > 0 && ident(s[pos - 1])))
+		return 0;
+	size_t len = 8;
+	if (s.compare(pos, 11, "__kernel_rt") == 0)
+		len = 11;
+	if (pos + len < s.size() && ident(s[pos + len]))
+		return 0;
+	*rt = len == 11;
+	return len;
+}
+
+static size_t find_entry(const std::string& s, size_t pos, size_t* len, bool* rt)
+{
+	while ((pos = s.find("__kernel", pos)) != std::string::npos) {
+		*len = entry_keyword(s, pos, rt);
+		if (*len)
+			return pos;
+		pos += 8;
+	}
+	return std::string::npos;
+}
+
+/* Index just past the ')' closing the parameter list opened at open. */
+static size_t match_paren(const std::string& s, size_t open)
+{
+	size_t i = open + 1;
+	for (int depth = 1; i < s.size() && depth > 0; ++i) {
+		if (s[i] == '(') depth++;
+		if (s[i] == ')') depth--;
+	}
+	return i;
+}
+
+/* Index just past the '}' closing the body opened at open, skipping
+   comments and literals. */
+static size_t match_brace(const std::string& s, size_t open)
+{
+	int depth = 0;
+	for (size_t i = open; i < s.size(); ++i) {
+		const char c = s[i];
+		if (c == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+			const size_t end = s.find("*/", i + 2);
+			i = end == std::string::npos ? s.size() : end + 1;
+		} else if (c == '/' && i + 1 < s.size() && s[i + 1] == '/') {
+			const size_t end = s.find('\n', i);
+			i = end == std::string::npos ? s.size() : end;
+		} else if (c == '"' || c == '\'') {
+			for (++i; i < s.size() && s[i] != c; ++i)
+				if (s[i] == '\\') ++i;
+		} else if (c == '{') {
+			depth++;
+		} else if (c == '}') {
+			if (--depth == 0)
+				return i + 1;
 		}
+	}
+	return std::string::npos;
+}
+
+static size_t line_of(const std::string& s, size_t pos)
+{
+	size_t line = 1;
+	for (size_t i = 0; i < pos && i < s.size(); ++i)
+		line += s[i] == '\n';
+	return line;
+}
+
+/* Append a parameter to every __kernel signature (prototypes included,
+   so declarations stay consistent); __kernel_rt entries too unless
+   plain_only. */
+static std::string append_entry_param(const std::string& source, const std::string& decl,
+                                      bool plain_only = false)
+{
+	std::string out = source;
+	size_t pos = 0, len;
+	bool rt;
+	while ((pos = find_entry(out, pos, &len, &rt)) != std::string::npos) {
 		const size_t open = out.find('(', pos);
 		if (open == std::string::npos)
 			break;
-		size_t close = open + 1;
-		for (int depth = 1; close < out.size() && depth > 0; ++close) {
-			if (out[close] == '(') depth++;
-			if (out[close] == ')') depth--;
+		if (rt && plain_only) {
+			pos = open;
+			continue;
 		}
-		close--;  /* at the closing ')' */
+		const size_t close = match_paren(out, open) - 1;
 		const size_t body = out.find_first_not_of(" \t\n", open + 1);
 		const bool empty = body != std::string::npos && out[body] == ')';
 		const std::string param = std::string(empty ? "" : ", ") + decl;
 		out.insert(close, param);
 		pos = close + param.size() + 1;
+	}
+	return out;
+}
+
+/* Targets without a raygen form read __kernel_rt as __kernel. */
+static std::string strip_rt_marker(const std::string& source)
+{
+	std::string out = source;
+	size_t pos = 0, len;
+	bool rt;
+	while ((pos = find_entry(out, pos, &len, &rt)) != std::string::npos) {
+		if (rt)
+			out.erase(pos + 8, 3);
+		pos += 8;
 	}
 	return out;
 }
@@ -238,23 +326,13 @@ static std::string rewrite_entries_msl(const std::string& source)
 {
 	std::string out = source;
 
-	const auto ident = [](char c) { return isalnum((unsigned char)c) || c == '_'; };
-	size_t pos = 0;
-	while ((pos = out.find("__kernel", pos)) != std::string::npos) {
-		const size_t end = pos + 8;
-		if ((pos > 0 && ident(out[pos - 1])) || (end < out.size() && ident(out[end]))) {
-			pos = end;
-			continue;
-		}
+	size_t pos = 0, len;
+	bool rt;
+	while ((pos = find_entry(out, pos, &len, &rt)) != std::string::npos) {
 		const size_t open = out.find('(', pos);
 		if (open == std::string::npos)
 			break;
-		size_t close = open + 1;
-		for (int depth = 1; close < out.size() && depth > 0; ++close) {
-			if (out[close] == '(') depth++;
-			if (out[close] == ')') depth--;
-		}
-		close--;  /* at the closing ')' */
+		const size_t close = match_paren(out, open) - 1;  /* at the closing ')' */
 
 		/* the kernel name is the identifier before the parameter list */
 		size_t name_end = open;
@@ -345,6 +423,153 @@ static std::string rewrite_entries_msl(const std::string& source)
 	return out;
 }
 
+static std::string param_name(const std::string& param)
+{
+	size_t end = param.size();
+	while (end > 0 && isspace((unsigned char)param[end - 1]))
+		end--;
+	size_t begin = end;
+	while (begin > 0 && (isalnum((unsigned char)param[begin - 1]) || param[begin - 1] == '_'))
+		begin--;
+	return param.substr(begin, end - begin);
+}
+
+static std::string clean_param(const std::string& param)
+{
+	std::string out;
+	for (char c : strip_comments(param)) {
+		if (isspace((unsigned char)c)) {
+			if (!out.empty() && out.back() != ' ')
+				out.push_back(' ');
+		} else {
+			out.push_back(c);
+		}
+	}
+	if (!out.empty() && out.back() == ' ')
+		out.pop_back();
+	return out;
+}
+
+/* Without const qualifiers, so a struct of the parameters is default
+   constructible. */
+static std::string strip_const(const std::string& param)
+{
+	std::string out = param;
+	size_t pos = 0;
+	while ((pos = out.find("const", pos)) != std::string::npos) {
+		const bool word = (pos == 0 || !isalnum((unsigned char)out[pos - 1])) &&
+		                  (pos + 5 >= out.size() || !isalnum((unsigned char)out[pos + 5])) &&
+		                  !(pos > 0 && out[pos - 1] == '_');
+		if (!word) {
+			pos += 5;
+			continue;
+		}
+		size_t end = pos + 5;
+		while (end < out.size() && out[end] == ' ')
+			end++;
+		out.erase(pos, end - pos);
+	}
+	return out;
+}
+
+/* CUDA entry rewrite. Plain entries take the global work offset as a
+   trailing parameter and compile only outside HUSK_OPTIX. A
+   __kernel_rt entry becomes an OptiX raygen program under its own
+   HUSK_OPTIX_ENTRY_<name> define: its parameters form a launch params
+   struct at __husk_params that unpacks into same-named locals, so the
+   body compiles unchanged, and the runtime packs staged arguments to
+   the same layout. */
+static bool rewrite_entries_cuda(const std::string& source, std::string& out, std::string& error)
+{
+	out.clear();
+	size_t cursor = 0, pos, len;
+	bool rt;
+	while ((pos = find_entry(source, cursor, &len, &rt)) != std::string::npos) {
+		const size_t open = source.find('(', pos);
+		if (open == std::string::npos)
+			break;
+		const size_t close = match_paren(source, open);
+		const size_t after = source.find_first_not_of(" \t\n", close);
+		const bool prototype = after == std::string::npos || source[after] != '{';
+		out.append(source, cursor, pos - cursor);
+
+		if (prototype) {
+			/* a declaration is inert in both compiles */
+			out.append("__kernel");
+			cursor = pos + len;
+			continue;
+		}
+
+		const size_t end = match_brace(source, after);
+		if (end == std::string::npos) {
+			error = "line " + std::to_string(line_of(source, pos)) + ": unterminated entry body";
+			return false;
+		}
+		const std::string signature = source.substr(pos + len, open - pos - len);
+
+		if (!rt) {
+			out += "\n#ifndef HUSK_OPTIX\n#line " + std::to_string(line_of(source, pos)) + "\n";
+			out += "__kernel" + signature + source.substr(open, end - open);
+			out += "\n#endif\n#line " + std::to_string(line_of(source, end)) + "\n";
+			cursor = end;
+			continue;
+		}
+
+		size_t name_end = open;
+		while (name_end > pos && isspace((unsigned char)source[name_end - 1]))
+			name_end--;
+		size_t name_begin = name_end;
+		while (name_begin > pos &&
+		       (isalnum((unsigned char)source[name_begin - 1]) || source[name_begin - 1] == '_'))
+			name_begin--;
+		const std::string name = source.substr(name_begin, name_end - name_begin);
+
+		std::vector<std::string> params;
+		size_t start = open + 1;
+		int depth = 0;
+		for (size_t i = open + 1; i < close; ++i) {
+			if (source[i] == '(') depth++;
+			if (source[i] == ')') depth--;
+			if ((source[i] == ',' && depth == 0) || i == close - 1) {
+				const std::string param = clean_param(source.substr(start, i - start));
+				if (!param.empty())
+					params.push_back(param);
+				start = i + 1;
+			}
+		}
+
+		std::string members, locals, defines;
+		for (const std::string& param : params) {
+			if (param.find("__local") != std::string::npos) {
+				error = "line " + std::to_string(line_of(source, pos)) + ": __kernel_rt " +
+					name + " takes a __local parameter; ray tracing entries have no local memory";
+				return false;
+			}
+			const std::string pname = param_name(param);
+			members += "\t" + strip_const(param) + ";\n";
+			if (pname == "__husk_prof")
+				defines += "#define __husk_prof (__husk_params.__husk_prof)\n";
+			else
+				locals += "\t" + param + " = __husk_params." + pname + ";\n";
+		}
+		members += "\t__husk_gwo_t __gwo;\n";
+		locals += "\tconst __husk_gwo_t __gwo = __husk_params.__gwo;\n";
+
+		const std::string struct_name = "__" + name + "_params";
+		out += "\n#ifdef HUSK_OPTIX_ENTRY_" + name + "\n";
+		out += "struct " + struct_name + " {\n" + members + "};\n";
+		out += "extern \"C\" { __constant__ " + struct_name + " __husk_params; }\n";
+		out += defines;
+		out += "extern \"C\" __global__ void __raygen__" + name + "()\n{\n" + locals;
+		out += "#line " + std::to_string(line_of(source, after)) + "\n";
+		out.append(source, after + 1, end - after - 1);
+		out += "\n#endif\n#line " + std::to_string(line_of(source, end)) + "\n";
+		cursor = end;
+	}
+	out.append(source, cursor, std::string::npos);
+	return true;
+}
+
 /* OpenCL swizzles map to the accessor methods in cuda_compat.h. */
 static std::string rewrite_swizzles_cuda(std::string out)
 {
@@ -395,6 +620,7 @@ int main(int argc, char** argv)
 	std::string input, output, lang, symbol;
 	std::vector<std::string> include_dirs;
 	std::vector<std::string> native_dirs;
+	std::vector<std::string> compat_files;
 	bool text = false;
 	bool profile = false;
 
@@ -404,6 +630,8 @@ int main(int argc, char** argv)
 			include_dirs.push_back(argv[++i]);
 		else if (strcmp(arg, "--native") == 0 && i + 1 < argc)
 			native_dirs.push_back(argv[++i]);
+		else if (strcmp(arg, "--compat") == 0 && i + 1 < argc)
+			compat_files.push_back(argv[++i]);
 		else if (strcmp(arg, "--lang") == 0 && i + 1 < argc)
 			lang = argv[++i];
 		else if (strcmp(arg, "--name") == 0 && i + 1 < argc)
@@ -425,7 +653,8 @@ int main(int argc, char** argv)
 	    (lang != "opencl" && lang != "msl" && lang != "cuda") ||
 	    (!text && symbol.empty())) {
 		fprintf(stderr, "usage: kernel_tool <input.cl> [-I <dir>]... [--native <dir>]... "
-			"--lang <opencl|msl|cuda> (--name <symbol> | --text) -o <output>\n");
+			"[--compat <file>]... --lang <opencl|msl|cuda> (--name <symbol> | --text) "
+			"-o <output>\n");
 		return 2;
 	}
 
@@ -444,15 +673,35 @@ int main(int argc, char** argv)
 	if (profile)
 		resolved = append_entry_param(resolved, "__global uint *__husk_prof");
 
-	const std::string compat = read_compat((lang + "_compat.h").c_str());
+	std::string compat;
+	for (const std::string& file : compat_files) {
+		const std::string text = read_file(file);
+		if (text.empty()) {
+			fprintf(stderr, "kernel_tool: cannot read %s\n", file.c_str());
+			return 1;
+		}
+		compat += text;
+		if (text.back() != '\n')
+			compat.push_back('\n');
+	}
+	compat += read_compat((lang + "_compat.h").c_str());
 	if (compat.empty())
 		return 1;
 	std::string rewritten = resolved;
-	if (lang == "msl")
-		rewritten = rewrite_entries_msl(resolved);
-	else if (lang == "cuda")
-		rewritten = rewrite_swizzles_cuda(
-			append_entry_param(resolved, "const __husk_gwo_t __gwo"));
+	if (lang == "msl") {
+		rewritten = rewrite_entries_msl(strip_rt_marker(resolved));
+	} else if (lang == "cuda") {
+		std::string entries;
+		if (!rewrite_entries_cuda(
+		        append_entry_param(resolved, "const __husk_gwo_t __gwo", true),
+		        entries, check_error)) {
+			fprintf(stderr, "kernel_tool: %s: %s\n", input.c_str(), check_error.c_str());
+			return 1;
+		}
+		rewritten = rewrite_swizzles_cuda(entries);
+	} else {
+		rewritten = strip_rt_marker(resolved);
+	}
 	const std::string translated =
 		(profile ? PROF_DEFINES : "") + compat + "#line 1\n" + rewritten;
 

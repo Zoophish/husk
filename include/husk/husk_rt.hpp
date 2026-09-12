@@ -24,18 +24,27 @@ struct Geometry {
 	size_t   stride = 0;
 	Buffer   indices = {};      /* packed uint32 triples; TRIANGLES only */
 	size_t   index_offset = 0;
+	unsigned vertices = 0;      /* positions the indices address */
 	unsigned count = 0;         /* triangles or boxes */
 	bool     opaque = true;     /* candidates need no filtering in the kernel */
 };
+
+/* Whether traversal commits an instance's hits itself or hands each
+   candidate to the kernel; FROM_GEOMETRY takes the geometry's flag. */
+enum class Opacity { FROM_GEOMETRY, OPAQUE, NON_OPAQUE };
 
 struct Instance {
 	float    transform[12] = { 1, 0, 0,  0, 1, 0,  0, 0, 1,  0, 0, 0 };  /* 3x4 affine, column-major */
 	unsigned blas = 0;          /* index into build_tlas's list */
 	unsigned mask = 0xffu;
 	unsigned user_id = 0;
+	Opacity  opacity = Opacity::FROM_GEOMETRY;
 };
 
 bool available(Device& device);
+
+/* Whether every kernel may trace, or only __kernel_rt entries. */
+bool inline_queries(Device& device);
 
 /* Builds queue on the stream like dispatches. */
 Accel build_blas(Device& device, const Geometry* geometry, int count, Stream stream = {});

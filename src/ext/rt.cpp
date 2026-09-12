@@ -15,6 +15,11 @@ static Backend* backend_of(Device& device)
 		created = metal_rt_backend(backend->native());
 		break;
 #endif
+#ifdef HUSK_HAVE_CUDA
+	case Api::CUDA:
+		created = cuda_rt_backend(backend->native());
+		break;
+#endif
 	default:
 		break;
 	}
@@ -34,6 +39,12 @@ static Backend* require(Device& device, const char* operation)
 bool available(Device& device)
 {
 	return backend_of(device) != nullptr;
+}
+
+bool inline_queries(Device& device)
+{
+	Backend* backend = backend_of(device);
+	return backend && backend->inline_queries();
 }
 
 Accel build_blas(Device& device, const Geometry* geometry, int count, Stream stream)

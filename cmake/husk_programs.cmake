@@ -1,45 +1,5 @@
-# Kernel program embedding.
-#
-#   husk_add_language(<name> EXT <ext> [COMPILE <command>... BINARY_EXT <ext>])
-#       Declares a target language of the kernel tool: <name> is its
-#       --lang value, its compat header stem (tools/<name>_compat.h) and
-#       the ProgramDesc field it fills; EXT is the extension of staged
-#       translations. COMPILE runs an offline compiler over each staged
-#       translation, <SOURCE> and <OUTPUT> standing for the paths, and
-#       BINARY_EXT names what it produces. Each backend declares its
-#       language beside its sources.
-#
-#   husk_native_includes(<lang> <dir>...)
-#       Roots of a language's native replacements for portable
-#       includes. Each mirrors the include tree: translating for <lang>
-#       resolves "rt/query.cl" to <dir>/rt/query.cl when that exists,
-#       ahead of every other search path. A replacement stands in for
-#       the portable file entirely.
-#
-#   husk_add_program(<name> SOURCE <file.cl> [INCLUDE_DIRS <dir>...])
-#       Declares a kernel program. The source is preprocessed at build
-#       time (quoted includes resolved against INCLUDE_DIRS and the
-#       source's own directory) and embedded as a byte array.
-#
-#   husk_add_programs(SOURCES <file.cl>... [INCLUDE_DIRS <dir>...])
-#       Declares every listed .cl that defines a __kernel entry point
-#       as a program named by its file stem; include-only .cl libraries
-#       are skipped. Pair with a caller-side file(GLOB ...
-#       CONFIGURE_DEPENDS) to declare a whole directory.
-#
-#   husk_embed_programs(<target>)
-#       Generates husk_programs.h/.cpp covering every declared program
-#       and adds them to <target>. Code fetches kernels through the
-#       generated descriptors:
-#
-#           #include "husk_programs.h"
-#           device->get_kernel(husk_programs::<name>, "<kernel>");
-#
-#   husk_stage_programs(<dir> TARGET <name> [OUTPUTS <var>])
-#       Translates every declared program for each declared language
-#       into <dir> for directory loading, running the language's
-#       offline compiler where it has one. Building <name> refreshes
-#       anything edited; OUTPUTS receives the paths.
+# Kernel program embedding: declare languages and programs, then
+# embed or stage them.
 
 # Program source directory applied by load_programs(table): relative
 # paths resolve against the module's directory at runtime. Configure it
@@ -60,6 +20,14 @@ set_property(GLOBAL PROPERTY HUSK_TOOLS_DIR "${CMAKE_CURRENT_LIST_DIR}/../tools"
 # order; a language must have a field before it can be declared.
 set_property(GLOBAL PROPERTY HUSK_PROGRAM_DESC_LANGUAGES opencl msl cuda)
 
+# husk_add_language(<name> EXT <ext> [COMPILE <command>... BINARY_EXT <ext>])
+# Declares a target language of the kernel tool: <name> is its
+# --lang value, its compat header stem (tools/<name>_compat.h) and
+# the ProgramDesc field it fills; EXT is the extension of staged
+# translations. COMPILE runs an offline compiler over each staged
+# translation, <SOURCE> and <OUTPUT> standing for the paths, and
+# BINARY_EXT names what it produces. Each backend declares its
+# language beside its sources.
 function(husk_add_language name)
 	cmake_parse_arguments(ARG "" "EXT;BINARY_EXT" "COMPILE" ${ARGN})
 	get_property(desc_languages GLOBAL PROPERTY HUSK_PROGRAM_DESC_LANGUAGES)
@@ -78,6 +46,12 @@ function(husk_add_language name)
 	set_property(GLOBAL PROPERTY HUSK_LANGUAGE_${name}_BINARY_EXT "${ARG_BINARY_EXT}")
 endfunction()
 
+# husk_native_includes(<lang> <dir>...)
+# Roots of a language's native replacements for portable
+# includes. Each mirrors the include tree: translating for <lang>
+# resolves "rt/query.cl" to <dir>/rt/query.cl when that exists,
+# ahead of every other search path. A replacement stands in for
+# the portable file entirely.
 function(husk_native_includes lang)
 	get_property(languages GLOBAL PROPERTY HUSK_LANGUAGES)
 	if(NOT lang IN_LIST languages)
@@ -89,6 +63,24 @@ function(husk_native_includes lang)
 	endforeach()
 endfunction()
 
+# husk_language_compat(<lang> <file>...)
+# Extra compatibility headers for <lang>, placed ahead of its own
+# in every translation; an extension's additions to the dialect.
+function(husk_language_compat lang)
+	get_property(languages GLOBAL PROPERTY HUSK_LANGUAGES)
+	if(NOT lang IN_LIST languages)
+		message(FATAL_ERROR "husk_language_compat(${lang}): no such language declared")
+	endif()
+	foreach(file ${ARGN})
+		get_filename_component(file "${file}" ABSOLUTE)
+		set_property(GLOBAL APPEND PROPERTY HUSK_LANGUAGE_${lang}_COMPAT_FILES "${file}")
+	endforeach()
+endfunction()
+
+# husk_add_program(<name> SOURCE <file.cl> [INCLUDE_DIRS <dir>...])
+# Declares a kernel program. The source is preprocessed at build
+# time (quoted includes resolved against INCLUDE_DIRS and the
+# source's own directory) and embedded as a byte array.
 function(husk_add_program name)
 	cmake_parse_arguments(ARG "" "SOURCE" "INCLUDE_DIRS" ${ARGN})
 	if(NOT ARG_SOURCE)
@@ -110,6 +102,11 @@ function(husk_add_program name)
 	set_property(GLOBAL PROPERTY HUSK_PROGRAM_${name}_INCLUDE_DIRS "${include_dirs}")
 endfunction()
 
+# husk_add_programs(SOURCES <file.cl>... [INCLUDE_DIRS <dir>...])
+# Declares every listed .cl that defines a __kernel entry point
+# as a program named by its file stem; include-only .cl libraries
+# are skipped. Pair with a caller-side file(GLOB ...
+# CONFIGURE_DEPENDS) to declare a whole directory.
 function(husk_add_programs)
 	cmake_parse_arguments(ARG "" "" "SOURCES;INCLUDE_DIRS" ${ARGN})
 	set(declared 0)
@@ -135,10 +132,15 @@ function(_husk_translate program lang out)
 	get_property(source GLOBAL PROPERTY HUSK_PROGRAM_${program}_SOURCE)
 	get_property(include_dirs GLOBAL PROPERTY HUSK_PROGRAM_${program}_INCLUDE_DIRS)
 	get_property(native_dirs GLOBAL PROPERTY HUSK_LANGUAGE_${lang}_NATIVE_DIRS)
+	get_property(compat_files GLOBAL PROPERTY HUSK_LANGUAGE_${lang}_COMPAT_FILES)
 	get_property(tools_dir GLOBAL PROPERTY HUSK_TOOLS_DIR)
 
 	set(include_args "")
 	set(deps "${source}")
+	foreach(file ${compat_files})
+		list(APPEND include_args --compat "${file}")
+		list(APPEND deps "${file}")
+	endforeach()
 	foreach(dir ${native_dirs})
 		list(APPEND include_args --native "${dir}")
 		file(GLOB_RECURSE dir_files CONFIGURE_DEPENDS "${dir}/*.h" "${dir}/*.cl")
@@ -173,6 +175,11 @@ function(_husk_translate program lang out)
 		VERBATIM)
 endfunction()
 
+# husk_stage_programs(<dir> TARGET <name> [OUTPUTS <var>])
+# Translates every declared program for each declared language
+# into <dir> for directory loading, running the language's
+# offline compiler where it has one. Building <name> refreshes
+# anything edited; OUTPUTS receives the paths.
 function(husk_stage_programs dir)
 	cmake_parse_arguments(ARG "" "TARGET;OUTPUTS" "" ${ARGN})
 	if(NOT ARG_TARGET)
@@ -215,6 +222,13 @@ function(husk_stage_programs dir)
 	endif()
 endfunction()
 
+# husk_embed_programs(<target>)
+# Generates husk_programs.h/.cpp covering every declared program
+# and adds them to <target>. Code fetches kernels through the
+# generated descriptors:
+#
+#     #include "husk_programs.h"
+#     device->get_kernel(husk_programs::<name>, "<kernel>");
 function(husk_embed_programs target)
 	get_property(programs GLOBAL PROPERTY HUSK_PROGRAMS)
 	if(NOT programs)

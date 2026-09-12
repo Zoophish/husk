@@ -22,7 +22,7 @@ option(HUSK_BACKEND_OPENCL "Build the OpenCL backend" ON)
 option(HUSK_BACKEND_METAL "Build the Metal backend (macOS)" OFF)
 option(HUSK_BACKEND_CUDA "Build the CUDA backend" OFF)
 
-# extensions: include/husk/husk_<ext>.hpp, sources in src/ext
+# extensions: include/husk/husk_<ext>.hpp, src/ext, cmake/husk_ext_<ext>.cmake
 option(HUSK_EXT_RT "Build the ray tracing extension (husk_rt.hpp)" OFF)
 
 if(NOT HUSK_BACKEND_OPENCL AND NOT HUSK_BACKEND_METAL AND NOT HUSK_BACKEND_CUDA)
@@ -84,12 +84,7 @@ if(HUSK_BACKEND_CUDA)
     endif()
 endif()
 if(HUSK_EXT_RT)
-    target_sources(husk PRIVATE src/ext/rt.cpp src/ext/rt_c.cpp)
-    target_compile_definitions(husk PUBLIC HUSK_EXT_RT)
-    if(HUSK_BACKEND_METAL)
-        target_sources(husk PRIVATE src/ext/rt_metal.mm)
-        set_source_files_properties(src/ext/rt_metal.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
-    endif()
+    include(cmake/husk_ext_rt.cmake)
 endif()
 if(UNIX AND NOT APPLE)
     target_link_libraries(husk PRIVATE ${CMAKE_DL_LIBS})  # dladdr for module-relative program dirs
@@ -109,6 +104,9 @@ if(HUSK_BUILD_TESTS)
         INCLUDE_DIRS tests/kernels)
     if(HUSK_BACKEND_METAL)
         husk_native_includes(msl tests/kernels/msl)
+    endif()
+    if(HUSK_BACKEND_CUDA)
+        husk_native_includes(cuda tests/kernels/cuda)
     endif()
 
     # directory loaders read per-backend translations; .bin caches land

@@ -19,8 +19,11 @@ typedef unsigned short half;
 struct __husk_gwo_t { uint v[4]; };
 __forceinline__ uint __husk_dim(const uint3 v, int d) { return d == 0 ? v.x : d == 1 ? v.y : v.z; }
 __forceinline__ uint __husk_dim(const dim3 v, int d) { return d == 0 ? v.x : d == 1 ? v.y : v.z; }
+/* an extension's compatibility header may define these first */
+#ifndef get_global_id
 #define get_global_id(d) (__husk_dim(blockIdx, (d)) * __husk_dim(blockDim, (d)) \
 	+ __husk_dim(threadIdx, (d)) + __gwo.v[(d)])
+#endif
 #define get_local_id(d) __husk_dim(threadIdx, (d))
 #define get_group_id(d) __husk_dim(blockIdx, (d))
 #define get_local_size(d) __husk_dim(blockDim, (d))

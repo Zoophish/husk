@@ -6,30 +6,34 @@
 
 static husk::Device* cpp(husk_device* d) { return (husk::Device*)d; }
 static husk::Stream cpp(husk_stream s) { return { s.id }; }
-static husk::rt::Accel cpp(husk_accel a) { return { a.id }; }
+static husk::rt::Accel cpp(husk_rt_accel a) { return { a.id }; }
 
-static husk::rt::Geometry to_cpp(const husk_geometry& in)
+static husk::rt::Geometry to_cpp(const husk_rt_geometry& in)
 {
 	husk::rt::Geometry out;
-	out.kind = in.kind == HUSK_GEOMETRY_AABBS
+	out.kind = in.kind == HUSK_RT_AABBS
 		? husk::rt::GeometryKind::AABBS : husk::rt::GeometryKind::TRIANGLES;
 	out.data = { in.data.id };
 	out.data_offset = in.data_offset;
 	out.stride = in.stride;
 	out.indices = { in.indices.id };
 	out.index_offset = in.index_offset;
+	out.vertices = in.vertices;
 	out.count = in.count;
 	out.opaque = in.opaque;
 	return out;
 }
 
-static husk::rt::Instance to_cpp(const husk_instance& in)
+static husk::rt::Instance to_cpp(const husk_rt_instance& in)
 {
 	husk::rt::Instance out;
 	memcpy(out.transform, in.transform, sizeof(out.transform));
 	out.blas = in.blas;
 	out.mask = in.mask;
 	out.user_id = in.user_id;
+	out.opacity = in.opacity == HUSK_OPACITY_OPAQUE ? husk::rt::Opacity::OPAQUE
+	            : in.opacity == HUSK_OPACITY_NON_OPAQUE ? husk::rt::Opacity::NON_OPAQUE
+	            : husk::rt::Opacity::FROM_GEOMETRY;
 	return out;
 }
 
@@ -38,7 +42,7 @@ bool husk_rt_available(husk_device* device)
 	return husk::rt::available(*cpp(device));
 }
 
-husk_accel husk_rt_build_blas(husk_device* device, const husk_geometry* geometry,
+husk_rt_accel husk_rt_build_blas(husk_device* device, const husk_rt_geometry* geometry,
                               int count, husk_stream stream)
 {
 	std::vector<husk::rt::Geometry> geometries((size_t)count);
@@ -47,8 +51,8 @@ husk_accel husk_rt_build_blas(husk_device* device, const husk_geometry* geometry
 	return { husk::rt::build_blas(*cpp(device), geometries.data(), count, cpp(stream)).id };
 }
 
-husk_accel husk_rt_build_tlas(husk_device* device, const husk_instance* instances,
-                              int count, const husk_accel* blas, int blas_count,
+husk_rt_accel husk_rt_build_tlas(husk_device* device, const husk_rt_instance* instances,
+                              int count, const husk_rt_accel* blas, int blas_count,
                               husk_stream stream)
 {
 	std::vector<husk::rt::Instance> inst((size_t)count);
@@ -61,12 +65,12 @@ husk_accel husk_rt_build_tlas(husk_device* device, const husk_instance* instance
 	                              structures.data(), blas_count, cpp(stream)).id };
 }
 
-uint64_t husk_rt_handle(husk_device* device, husk_accel accel)
+uint64_t husk_rt_handle(husk_device* device, husk_rt_accel accel)
 {
 	return husk::rt::handle(*cpp(device), cpp(accel));
 }
 
-void husk_rt_release(husk_device* device, husk_accel accel)
+void husk_rt_release(husk_device* device, husk_rt_accel accel)
 {
 	husk::rt::release(*cpp(device), cpp(accel));
 }

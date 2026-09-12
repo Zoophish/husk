@@ -19,7 +19,9 @@ instance_descriptor(const Instance& inst, id<MTLAccelerationStructure> blas)
 	for (int c = 0; c < 4; ++c)
 		d.transformationMatrix.columns[c] = MTLPackedFloat3Make(
 			inst.transform[c * 3 + 0], inst.transform[c * 3 + 1], inst.transform[c * 3 + 2]);
-	d.options = MTLAccelerationStructureInstanceOptionNone;
+	d.options = inst.opacity == Opacity::OPAQUE ? MTLAccelerationStructureInstanceOptionOpaque
+	          : inst.opacity == Opacity::NON_OPAQUE ? MTLAccelerationStructureInstanceOptionNonOpaque
+	          : MTLAccelerationStructureInstanceOptionNone;
 	d.mask = inst.mask;
 	d.intersectionFunctionTableOffset = 0;
 	d.userID = inst.user_id;
@@ -195,6 +197,8 @@ public:
 		return result;
 		}
 	}
+
+	bool inline_queries() override { return true; }
 
 	uint64_t handle(Accel accel) override
 	{

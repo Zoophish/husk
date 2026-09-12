@@ -8,6 +8,7 @@ A cross-platform build and runtime framework for compute kernels.
 - Runtime backend switching
 - Single-source kernels in portable OpenCL C
 - Program pre-compilation and hot reload
+- Extensions (Hardware RT)
 - Profiling
 - C++17 and C99 API
 
@@ -139,6 +140,7 @@ Conventions:
   backend defines for kernel code
 - device pointers are always valid, so lookups that can miss return
   an offset with a sentinel value
+
 
 <details>
 <summary>Primitives</summary>

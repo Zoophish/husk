@@ -200,11 +200,19 @@ static bool fence_passed(const Fence& f)
 		&& (!f.event || f.event.signaledValue >= f.value);
 }
 
-/* Released while GPU work may still read it; freed once the fence passes. */
+/* Released while GPU work may still read it; freed once every fence passes. */
 struct Retired {
 	id<MTLAllocation> allocation;
-	Fence fence;
+	std::vector<Fence> fences;
 };
+
+static bool retired_passed(const Retired& r)
+{
+	for (const Fence& f : r.fences)
+		if (!fence_passed(f))
+			return false;
+	return true;
+}
 
 /* same-stream work orders across every stage the encoder carries */
 static constexpr MTLStages STREAM_STAGES =
@@ -462,7 +470,7 @@ public:
 	{
 		size_t kept = 0;
 		for (Retired& r : m_retired) {
-			if (fence_passed(r.fence)) {
+			if (retired_passed(r)) {
 				residency_remove(r.allocation);
 				r.allocation = nil;
 				continue;
@@ -472,10 +480,22 @@ public:
 		m_retired.resize(kept);
 	}
 
-	/* m_mutex held. */
+	/* m_mutex held. For allocations only the device queue touched. */
 	void retire_on_timeline(id<MTLAllocation> allocation)
 	{
-		m_retired.push_back(Retired{ allocation, Fence{ m_timeline, m_timeline_value } });
+		m_retired.push_back(Retired{ allocation, { Fence{ m_timeline, m_timeline_value } } });
+	}
+
+	/* m_mutex held, streams submitted. For allocations any stream may
+	   have read: behind every stream's last commit and the timeline. */
+	void retire_everywhere(id<MTLAllocation> allocation)
+	{
+		Retired r{ allocation, { Fence{ m_timeline, m_timeline_value } } };
+		r.fences.push_back(Fence{ m_default_stream.event, m_default_stream.counter });
+		for (const StreamState& st : m_streams)
+			if (st.alive)
+				r.fences.push_back(Fence{ st.event, st.counter });
+		m_retired.push_back(std::move(r));
 	}
 
 	/* ---- Program loading ---- */
@@ -822,7 +842,7 @@ public:
 			m_arg_pool[i].fence = fence;
 		s.open_args.clear();
 		for (id<MTLAllocation> allocation : s.open_retired)
-			m_retired.push_back(Retired{ allocation, fence });
+			m_retired.push_back(Retired{ allocation, { fence } });
 		s.open_retired.clear();
 	}
 
@@ -1093,7 +1113,7 @@ public:
 		if (s && s->open_ctx >= 0)
 			s->open_retired.push_back(allocation);
 		else if (s)
-			m_retired.push_back(Retired{ allocation, Fence{ s->event, s->counter } });
+			m_retired.push_back(Retired{ allocation, { Fence{ s->event, s->counter } } });
 		else
 			retire_on_timeline(allocation);
 	}
@@ -1513,9 +1533,7 @@ public:
 					unmap_chunk(*record, i);
 			release_empty_slabs();
 		}
-		/* GPU work committed before now may still read it; it leaves the
-		   residency set and is freed once the timeline passes. */
-		retire_on_timeline(record->buffer);
+		retire_everywhere(record->buffer);
 		m_total_allocated -= record->held();
 		record->buffer = nil;
 		record->size = 0;

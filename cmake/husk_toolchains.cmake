@@ -1,16 +1,4 @@
 # Offline kernel compilers husk's packaging modes depend on.
-#
-#   husk_toolchain_clspv()
-#       Provides clspv (OpenCL C -> Vulkan SPIR-V). Uses a clspv found
-#       on PATH (or HUSK_CLSPV_EXECUTABLE) when available; otherwise
-#       fetches a pinned revision and builds it as an external project.
-#       Sets HUSK_CLSPV in the caller's scope to the executable path
-#       and defines the husk_clspv target other targets can depend on.
-#
-# clspv has no binary distribution, so the fallback build compiles its
-# pinned LLVM checkout — slow (tens of minutes) but one-off: it lands
-# in HUSK_TOOLCHAIN_DIR, which defaults to a per-user cache so wiping a
-# project build tree never repeats it.
 
 set(HUSK_TOOLCHAIN_DIR "$ENV{HOME}/.cache/husk/toolchain" CACHE PATH
 	"Directory where husk builds and caches offline kernel compilers")
@@ -19,6 +7,14 @@ set(HUSK_TOOLCHAIN_DIR "$ENV{HOME}/.cache/husk/toolchain" CACHE PATH
 set(HUSK_CLSPV_GIT_TAG "8210f9dad6c20ab6bc1a9e91dd311246b192318b" CACHE STRING
 	"clspv revision to fetch when building the toolchain")
 
+# Provides clspv (OpenCL C -> Vulkan SPIR-V): one found on PATH or at
+# HUSK_CLSPV_EXECUTABLE, else a pinned revision fetched and built as an
+# external project. Sets HUSK_CLSPV in the caller's scope to the
+# executable and defines the husk_clspv target to depend on.
+#
+# clspv has no binary distribution, so the fallback build compiles its
+# pinned LLVM checkout: slow (tens of minutes) but one-off, landing in
+# HUSK_TOOLCHAIN_DIR, a per-user cache that outlives project build trees.
 function(husk_toolchain_clspv)
 	if(HUSK_CLSPV)
 		return()
@@ -65,3 +61,4 @@ function(husk_toolchain_clspv)
 
 	set(HUSK_CLSPV "${clspv_bin}" PARENT_SCOPE)
 endfunction()
+

@@ -132,6 +132,16 @@ bool husk_run_kernel(husk_device* device, husk_kernel kernel, unsigned work_dim,
                      const size_t* global_work_offset,
                      husk_stream stream);
 
+/* Threadgroup counts (three uint32) read from args at offset on the
+   device; backends without indirect dispatch launch max_global_work_size. */
+bool husk_run_kernel_indirect(husk_device* device, husk_kernel kernel,
+                              unsigned work_dim, husk_buffer args, size_t offset,
+                              const size_t* max_global_work_size,
+                              const size_t* local_work_size,
+                              husk_stream stream);
+
+size_t husk_kernel_max_local_size(husk_device* device, husk_kernel kernel);
+
 /* ---- Profiling ---- */
 
 /* Zone slots in the kernel profiling counter buffer (HUSK_PROFILE

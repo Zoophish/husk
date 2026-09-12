@@ -1,4 +1,5 @@
 #include "backend.h"
+#include "husk_metal.h"
 
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
@@ -7,8 +8,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <deque>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -165,14 +168,6 @@ struct BufferRecord {
 	size_t held() const { return sparse ? 0 : size; }
 };
 
-/* A buffer whose handle was released while GPU work might still read it.
-   Stays resident and alive until the timeline passes the value current
-   at release. */
-struct RetiredBuffer {
-	id<MTLBuffer> buffer;
-	uint64_t fence;
-};
-
 /* Staged kernel arguments: buffer bindings by index, and by-value bytes
    packed into one trailing constants binding at dispatch. */
 struct StagedArg {
@@ -189,24 +184,67 @@ struct KernelRecord {
 	bool zone_counters = false;
 };
 
-/* Per-dispatch recording state. A dispatch binds addresses into its own
-   argument table and writes by-value args into its own constants buffer;
-   both must stay stable until the dispatch executes, so a context returns
-   to the pool only once the timeline passes the value it was committed at. */
+/* When pooled state is safe to reuse: the event its last commit
+   signals and the value. An open context holds IN_USE_FENCE, which
+   never passes; a fresh one has no event and passes at once. */
+static constexpr uint64_t IN_USE_FENCE = ~(uint64_t)0;
+
+struct Fence {
+	id<MTLSharedEvent> event = nil;
+	uint64_t value = 0;
+};
+
+static bool fence_passed(const Fence& f)
+{
+	return f.value != IN_USE_FENCE
+		&& (!f.event || f.event.signaledValue >= f.value);
+}
+
+/* Released while GPU work may still read it; freed once the fence passes. */
+struct Retired {
+	id<MTLAllocation> allocation;
+	Fence fence;
+};
+
+/* same-stream work orders across every stage the encoder carries */
+static constexpr MTLStages STREAM_STAGES =
+	MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure;
+
+/* The display compositor cannot preempt inside a command buffer, so an
+   open batch submits once it holds this many dispatches. */
+static constexpr size_t BATCH_MAX_DISPATCHES = 8;
+
 struct DispatchContext {
 	id<MTL4CommandAllocator> allocator;
 	id<MTL4CommandBuffer> command_buffer;
-	id<MTL4ArgumentTable> arg_table;
-	id<MTLBuffer> constants;
-	uint64_t fence = 0;
+	Fence fence;
 };
 
-/* Streams are a logical grouping for the caller's cross-dependency events;
-   all work runs on the one queue and orders through barriers. */
+/* One dispatch's bindings: its argument table and by-value constants
+   must stay stable until the dispatch executes, so these pool on the
+   same fence rule. */
+struct ArgContext {
+	id<MTL4ArgumentTable> arg_table;
+	id<MTLBuffer> constants;
+	Fence fence;
+};
+
+/* A stream is a queue of its own: each commit waits for the stream's
+   previous one, so a stream runs in order and streams overlap. Cross-
+   stream order is the caller's events, and transfers and mappings on
+   the device queue order after every stream. A stream's dispatches
+   accumulate in one open command buffer and submit together on flush,
+   finish, an event record, a transfer or a mapping, so a run of small
+   kernels costs one commit. */
 struct StreamState {
+	id<MTL4CommandQueue> queue = nil;
 	id<MTLSharedEvent> event = nil;   /* created on first dispatch */
 	uint64_t counter = 0;
 	std::vector<std::pair<id<MTLSharedEvent>, uint64_t>> pending_waits;
+	int open_ctx = -1;                /* m_ctx_pool index of the open buffer */
+	id<MTL4ComputeCommandEncoder> encoder = nil;
+	std::vector<uint32_t> open_args;  /* m_arg_pool indices bound in it */
+	std::vector<id<MTLAllocation>> open_retired;  /* fenced at its submit */
 	uint32_t generation = 0;
 	bool alive = false;
 };
@@ -218,9 +256,15 @@ struct EventRecord {
 	bool alive = false;
 };
 
+/* GPU times of one committed buffer, written by its feedback handler.
+   Zero until the buffer has run. */
+struct CommitTiming {
+	std::atomic<double> start{0.0};
+	std::atomic<double> end{0.0};
+};
+
 struct PendingDispatch {
-	id<MTLSharedEvent> done;
-	uint64_t done_value;
+	std::shared_ptr<CommitTiming> timing;
 	const char* kernel;
 	uint64_t stream;
 	uint64_t sequence;
@@ -244,17 +288,12 @@ static const char* queue_error_name(NSInteger code)
 	}
 }
 
-/* Barrier that orders a dispatch or copy after every prior producer on the
-   queue — compute, copy, and sparse mapping — reproducing the automatic
-   hazard tracking of classic Metal on the explicit Metal 4 model. */
-static constexpr MTLStages QUEUE_PRODUCER_STAGES =
-	MTLStageDispatch | MTLStageBlit | MTLStageResourceState;
-
-
-class MetalDevice final : public BackendDevice {
+class MetalDevice final : public BackendDevice, public metal::Context {
 public:
 	DeviceInfo device_info;
 	id<MTLDevice> m_device = nil;
+	/* The device queue: transfers and sparse mappings, ordered after
+	   every stream. Streams carry their own queues. */
 	id<MTL4CommandQueue> m_queue = nil;
 	id<MTL4Compiler> m_compiler = nil;
 
@@ -271,8 +310,9 @@ public:
 	id<MTLResidencySet> m_residency = nil;
 	bool m_residency_dirty = false;
 
-	/* Host-visible timeline: signalled after every commit, so the host can
-	   tell when a dispatch context or retired buffer is safe to reclaim. */
+	/* The device queue's timeline: signalled after every transfer and
+	   mapping. Streams wait on it before each commit, and retired
+	   staging buffers reclaim by it. */
 	id<MTLSharedEvent> m_timeline = nil;
 	uint64_t m_timeline_value = 0;
 
@@ -286,10 +326,11 @@ public:
 	std::unordered_map<std::string, uint64_t> m_kernel_ids;
 
 	std::vector<DispatchContext> m_ctx_pool;
+	std::vector<ArgContext> m_arg_pool;
 
 	std::vector<BufferRecord> m_mems;
 	std::vector<uint32_t> m_free_mem_slots;
-	std::vector<RetiredBuffer> m_retired;
+	std::vector<Retired> m_retired;
 	size_t m_total_allocated = 0;
 
 	size_t m_tile_bytes = 0;
@@ -304,6 +345,8 @@ public:
 	/* Dispatch profiling. */
 	bool m_profiling = false;
 	uint64_t m_prof_sequence = 0;
+	double m_prof_base = 0.0;
+	std::shared_ptr<CommitTiming> m_last_timing;
 	std::deque<PendingDispatch> m_pending;
 	bool m_prof_drop_logged = false;
 	static constexpr size_t PROF_PENDING_CAP = 16384;
@@ -329,6 +372,7 @@ public:
 				[m_queue addResidencySet:m_residency];
 			m_tile_bytes = [device sparseTileSizeInBytesForSparsePageSize:SPARSE_PAGE];
 			m_timeline = [device newSharedEvent];
+			m_default_stream.queue = new_stream_queue();
 		}
 		if (!m_queue || !m_compiler || !m_residency || !m_timeline) {
 			HUSK_ERROR("failed to create Metal 4 command queue objects");
@@ -351,6 +395,7 @@ public:
 
 	void cleanup()
 	{
+		release_extensions();
 		m_pending.clear();
 		m_default_stream = {};
 		m_streams.clear();
@@ -358,6 +403,7 @@ public:
 		m_events.clear();
 		m_free_event_slots.clear();
 		m_ctx_pool.clear();
+		m_arg_pool.clear();
 		m_mems.clear();
 		m_free_mem_slots.clear();
 		m_retired.clear();
@@ -377,7 +423,7 @@ public:
 
 	/* ---- Residency ---- */
 
-	void residency_add(id<MTLAllocation> allocation)
+	void residency_add(id<MTLAllocation> allocation) override
 	{
 		if (@available(macOS 26.0, *)) {
 			[m_residency addAllocation:allocation];
@@ -385,7 +431,7 @@ public:
 		}
 	}
 
-	void residency_remove(id<MTLAllocation> allocation)
+	void residency_remove(id<MTLAllocation> allocation) override
 	{
 		if (@available(macOS 26.0, *)) {
 			[m_residency removeAllocation:allocation];
@@ -415,15 +461,21 @@ public:
 	void reclaim_retired()
 	{
 		size_t kept = 0;
-		for (RetiredBuffer& r : m_retired) {
-			if (timeline_passed(r.fence)) {
-				residency_remove(r.buffer);
-				r.buffer = nil;
+		for (Retired& r : m_retired) {
+			if (fence_passed(r.fence)) {
+				residency_remove(r.allocation);
+				r.allocation = nil;
 				continue;
 			}
 			m_retired[kept++] = r;
 		}
 		m_retired.resize(kept);
+	}
+
+	/* m_mutex held. */
+	void retire_on_timeline(id<MTLAllocation> allocation)
+	{
+		m_retired.push_back(Retired{ allocation, Fence{ m_timeline, m_timeline_value } });
 	}
 
 	/* ---- Program loading ---- */
@@ -621,48 +673,107 @@ public:
 		it->align = align;
 	}
 
+	id<MTL4CommandQueue> new_stream_queue()
+	{
+		id<MTL4CommandQueue> queue = nil;
+		if (@available(macOS 26.0, *)) {
+			queue = [m_device newMTL4CommandQueue];
+			if (queue && m_residency)
+				[queue addResidencySet:m_residency];
+		}
+		return queue;
+	}
+
+	/* m_mutex held. Order the device queue after every stream's
+	   committed work and after its own. */
+	void device_queue_wait_streams()
+	{
+		if (@available(macOS 26.0, *)) {
+			if (m_default_stream.event && m_default_stream.counter > 0)
+				[m_queue waitForEvent:m_default_stream.event
+				                value:m_default_stream.counter];
+			for (const StreamState& st : m_streams)
+				if (st.alive && st.event && st.counter > 0)
+					[m_queue waitForEvent:st.event value:st.counter];
+			if (m_timeline_value > 0)
+				[m_queue waitForEvent:m_timeline value:m_timeline_value];
+		}
+	}
+
 	/* ---- Dispatch contexts ---- */
 
-	/* A context whose last dispatch has completed, else a fresh one. */
-	DispatchContext* acquire_context()
+	/* A context whose last work has completed, else a fresh one. */
+	int acquire_context()
 	{
-		for (DispatchContext& ctx : m_ctx_pool) {
-			if (ctx.fence != 0 && !timeline_passed(ctx.fence))
+		for (size_t i = 0; i < m_ctx_pool.size(); ++i) {
+			DispatchContext& ctx = m_ctx_pool[i];
+			if (!fence_passed(ctx.fence))
 				continue;
 			if (@available(macOS 26.0, *))
 				[ctx.allocator reset];
-			return &ctx;
+			ctx.fence.value = IN_USE_FENCE;
+			return (int)i;
 		}
 		DispatchContext ctx;
+		ctx.fence.value = IN_USE_FENCE;
 		if (@available(macOS 26.0, *)) {
 			ctx.allocator = [m_device newCommandAllocator];
 			ctx.command_buffer = [m_device newCommandBuffer];
+		}
+		m_ctx_pool.push_back(ctx);
+		return (int)m_ctx_pool.size() - 1;
+	}
+
+	uint32_t acquire_args()
+	{
+		for (size_t i = 0; i < m_arg_pool.size(); ++i) {
+			ArgContext& a = m_arg_pool[i];
+			if (fence_passed(a.fence)) {
+				a.fence.value = IN_USE_FENCE;
+				return (uint32_t)i;
+			}
+		}
+		ArgContext a;
+		a.fence.value = IN_USE_FENCE;
+		if (@available(macOS 26.0, *)) {
 			MTL4ArgumentTableDescriptor* desc = [MTL4ArgumentTableDescriptor new];
 			desc.maxBufferBindCount = MAX_BUFFER_BINDINGS;
 			NSError* error = nil;
-			ctx.arg_table = [m_device newArgumentTableWithDescriptor:desc error:&error];
-			if (!ctx.arg_table)
+			a.arg_table = [m_device newArgumentTableWithDescriptor:desc error:&error];
+			if (!a.arg_table)
 				HUSK_ERROR("failed to create argument table: %s",
 					error ? error.localizedDescription.UTF8String : "unknown error");
-			ctx.constants = [m_device newBufferWithLength:4096
+			a.constants = [m_device newBufferWithLength:4096
 				options:MTLResourceStorageModeShared];
-			residency_add(ctx.constants);
+			residency_add(a.constants);
 		}
-		m_ctx_pool.push_back(ctx);
-		return &m_ctx_pool.back();
+		m_arg_pool.push_back(a);
+		return (uint32_t)m_arg_pool.size() - 1;
 	}
 
-	/* Signal the timeline and the stream event after committed work. The
-	   feedback handler reports GPU errors always and timing under the log,
-	   the way the classic completion handler did. */
-	uint64_t commit_context(DispatchContext* ctx, StreamState* s, std::string label)
+	/* Commit on the stream's queue behind the stream's previous commit
+	   and every transfer, or on the device queue behind every stream;
+	   signal the stream event or the timeline after. The feedback
+	   handler reports GPU errors always and timing under the log, the
+	   way the classic completion handler did. */
+	Fence commit_context(DispatchContext* ctx, StreamState* s, std::string label)
 	{
+		Fence fence;
 		if (@available(macOS 26.0, *)) {
 			MTL4CommitOptions* options = [MTL4CommitOptions new];
 			const bool log = gpu_log_enabled();
 			if (log)
 				HUSK_INFO("submit: %s", label.c_str());
+			std::shared_ptr<CommitTiming> timing;
+			if (m_profiling) {
+				timing = std::make_shared<CommitTiming>();
+				m_last_timing = timing;
+			}
 			[options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+				if (timing) {
+					timing->start.store(feedback.GPUStartTime);
+					timing->end.store(feedback.GPUEndTime);
+				}
 				if (feedback.error)
 					HUSK_ERROR("%s: command buffer failed: %s (%s code %ld, %.1f ms gpu)",
 						label.c_str(), queue_error_name(feedback.error.code),
@@ -672,13 +783,80 @@ public:
 					HUSK_INFO("%s: %.1f ms gpu", label.c_str(),
 						(feedback.GPUEndTime - feedback.GPUStartTime) * 1000.0);
 			}];
-			[m_queue commit:&ctx->command_buffer count:1 options:options];
-			[m_queue signalEvent:m_timeline value:++m_timeline_value];
-			if (s)
-				[m_queue signalEvent:s->event value:++s->counter];
+			if (s) {
+				if (s->counter > 0)
+					[s->queue waitForEvent:s->event value:s->counter];
+				if (m_timeline_value > 0)
+					[s->queue waitForEvent:m_timeline value:m_timeline_value];
+				[s->queue commit:&ctx->command_buffer count:1 options:options];
+				[s->queue signalEvent:s->event value:++s->counter];
+				fence.event = s->event;
+				fence.value = s->counter;
+			} else {
+				device_queue_wait_streams();
+				[m_queue commit:&ctx->command_buffer count:1 options:options];
+				[m_queue signalEvent:m_timeline value:++m_timeline_value];
+				fence.event = m_timeline;
+				fence.value = m_timeline_value;
+			}
 		}
-		ctx->fence = m_timeline_value;
-		return m_timeline_value;
+		ctx->fence = fence;
+		return fence;
+	}
+
+	/* m_mutex held. Close and commit the stream's open buffer. */
+	void submit_stream(StreamState& s, const char* label)
+	{
+		if (s.open_ctx < 0)
+			return;
+		DispatchContext* ctx = &m_ctx_pool[s.open_ctx];
+		if (@available(macOS 26.0, *)) {
+			[s.encoder endEncoding];
+			[ctx->command_buffer endCommandBuffer];
+		}
+		s.encoder = nil;
+		s.open_ctx = -1;
+		residency_flush();
+		const Fence fence = commit_context(ctx, &s, label);
+		for (uint32_t i : s.open_args)
+			m_arg_pool[i].fence = fence;
+		s.open_args.clear();
+		for (id<MTLAllocation> allocation : s.open_retired)
+			m_retired.push_back(Retired{ allocation, fence });
+		s.open_retired.clear();
+	}
+
+	/* m_mutex held. A queue wait gates every later commit on the
+	   stream, the open buffer's included. */
+	id<MTL4ComputeCommandEncoder> open_encoder(StreamState& s)
+	{
+		if (@available(macOS 26.0, *)) {
+			for (const auto& wait : s.pending_waits)
+				[s.queue waitForEvent:wait.first value:wait.second];
+			s.pending_waits.clear();
+			if (s.open_ctx < 0) {
+				s.open_ctx = acquire_context();
+				DispatchContext* ctx = &m_ctx_pool[s.open_ctx];
+				[ctx->command_buffer beginCommandBufferWithAllocator:ctx->allocator];
+				[ctx->command_buffer useResidencySet:m_residency];
+				s.encoder = [ctx->command_buffer computeCommandEncoder];
+			} else {
+				[s.encoder barrierAfterEncoderStages:STREAM_STAGES
+				                 beforeEncoderStages:STREAM_STAGES
+				                   visibilityOptions:MTL4VisibilityOptionDevice];
+			}
+		}
+		return s.encoder;
+	}
+
+	/* m_mutex held. Transfers, mappings, waits and buffer retirement
+	   order against committed work only, so open work goes first. */
+	void submit_all_streams()
+	{
+		submit_stream(m_default_stream, "batch");
+		for (StreamState& s : m_streams)
+			if (s.alive)
+				submit_stream(s, "batch");
 	}
 
 	/* ---- BackendDevice ---- */
@@ -755,6 +933,37 @@ public:
 	                const size_t* global_work_offset,
 	                Stream stream) override
 	{
+		return dispatch(kernel, work_dim, global_work_size, local_work_size,
+		                global_work_offset, stream, 0);
+	}
+
+	bool run_kernel_indirect(Kernel kernel, unsigned work_dim,
+	                         Buffer args, size_t offset,
+	                         const size_t* max_global_work_size,
+	                         const size_t* local_work_size,
+	                         Stream stream) override
+	{
+		BufferRecord* mem = resolve_mem_record(args, "run_kernel_indirect");
+		if (!mem || !local_work_size) return false;
+		return dispatch(kernel, work_dim, max_global_work_size, local_work_size,
+		                nullptr, stream, mem->buffer.gpuAddress + offset);
+	}
+
+	size_t kernel_max_local_size(Kernel kernel) override
+	{
+		KernelRecord* record = resolve_kernel(kernel, "kernel_max_local_size");
+		if (!record) return 0;
+		return (size_t)record->pipeline.maxTotalThreadsPerThreadgroup;
+	}
+
+	/* indirect: GPU address of the threadgroup counts, 0 for a direct
+	   dispatch of global_work_size. */
+	bool dispatch(Kernel kernel, unsigned work_dim,
+	              const size_t* global_work_size,
+	              const size_t* local_work_size,
+	              const size_t* global_work_offset,
+	              Stream stream, MTLGPUAddress indirect)
+	{
 		KernelRecord* record = resolve_kernel(kernel, "run_kernel");
 		if (!record) return false;
 		StreamState* s = resolve_stream(stream, "run_kernel");
@@ -765,25 +974,12 @@ public:
 		@autoreleasepool {
 		std::lock_guard<std::mutex> lock(m_mutex);
 		reclaim_retired();
-		DispatchContext* ctx = acquire_context();
-		residency_flush();  /* after acquire: a fresh context adds its constants buffer */
 
-		/* Cross-stream waits the caller declared. */
+		id<MTL4ComputeCommandEncoder> encoder = open_encoder(*s);
+		const uint32_t arg_index = acquire_args();
+		ArgContext* ctx = &m_arg_pool[arg_index];
+		s->open_args.push_back(arg_index);
 		if (@available(macOS 26.0, *)) {
-			for (const auto& wait : s->pending_waits)
-				[m_queue waitForEvent:wait.first value:wait.second];
-		}
-		s->pending_waits.clear();
-
-		id<MTL4ComputeCommandEncoder> encoder = nil;
-		if (@available(macOS 26.0, *)) {
-			[ctx->command_buffer beginCommandBufferWithAllocator:ctx->allocator];
-			[ctx->command_buffer useResidencySet:m_residency];
-			encoder = [ctx->command_buffer computeCommandEncoder];
-			/* Order after every prior producer on the queue. */
-			[encoder barrierAfterQueueStages:QUEUE_PRODUCER_STAGES
-			                    beforeStages:MTLStageDispatch
-			               visibilityOptions:MTL4VisibilityOptionDevice];
 			[encoder setComputePipelineState:record->pipeline];
 			[encoder setArgumentTable:ctx->arg_table];
 		}
@@ -843,24 +1039,82 @@ public:
 		}
 
 		if (@available(macOS 26.0, *)) {
-			[encoder dispatchThreads:grid threadsPerThreadgroup:threadgroup];
-			[encoder endEncoding];
-			[ctx->command_buffer endCommandBuffer];
+			if (indirect)
+				[encoder dispatchThreadgroupsWithIndirectBuffer:indirect
+				                         threadsPerThreadgroup:threadgroup];
+			else
+				[encoder dispatchThreads:grid threadsPerThreadgroup:threadgroup];
 		}
-		const uint64_t fence = commit_context(ctx, s, record->name);
-		if (m_profiling)
-			note_dispatch(s->event, s->counter, kernel, stream,
-				work_dim, global_work_size, global_work_offset);
-		(void)fence;
+		/* Completion is tracked per command buffer, so profiled and
+		   logged dispatches submit alone. */
+		if (m_profiling || gpu_log_enabled()) {
+			submit_stream(*s, record->name.c_str());
+			if (m_profiling)
+				note_dispatch(kernel, stream,
+					work_dim, global_work_size, global_work_offset);
+		} else if (s->open_args.size() >= BATCH_MAX_DISPATCHES) {
+			submit_stream(*s, "batch");
+		}
 		}
 		return true;
 	}
 
-	void note_dispatch(id<MTLSharedEvent> done, uint64_t done_value,
-	                   Kernel kernel, Stream stream, unsigned work_dim,
+	/* ---- metal::Context ---- */
+
+	void* native() override { return static_cast<metal::Context*>(this); }
+
+	id<MTLDevice> device() override { return m_device; }
+
+	id<MTLBuffer> buffer(Buffer handle) override
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		BufferRecord* record = resolve_mem_record(handle, "buffer");
+		return record ? record->buffer : nil;
+	}
+
+	bool encode(Stream stream, void (^body)(id<MTL4ComputeCommandEncoder>)) override
+	{
+		StreamState* s = resolve_stream(stream, "encode");
+		if (!s) return false;
+		if (!s->event)
+			s->event = [m_device newSharedEvent];
+		@autoreleasepool {
+		std::lock_guard<std::mutex> lock(m_mutex);
+		reclaim_retired();
+		body(open_encoder(*s));
+		}
+		return true;
+	}
+
+	void retire(Stream stream, id<MTLAllocation> allocation) override
+	{
+		StreamState* s = resolve_stream(stream, "retire");
+		std::lock_guard<std::mutex> lock(m_mutex);
+		if (s && s->open_ctx >= 0)
+			s->open_retired.push_back(allocation);
+		else if (s)
+			m_retired.push_back(Retired{ allocation, Fence{ s->event, s->counter } });
+		else
+			retire_on_timeline(allocation);
+	}
+
+	/* Submit the stream's open work, then block until it completes. */
+	void wait_stream_submitted(StreamState& s)
+	{
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			submit_stream(s, "batch");
+		}
+		wait_shared_event(s.event, s.counter);
+	}
+
+	/* m_mutex held; follows the dispatch's own submit. */
+	void note_dispatch(Kernel kernel, Stream stream, unsigned work_dim,
 	                   const size_t* global_work_size,
 	                   const size_t* global_work_offset)
 	{
+		if (!m_last_timing)
+			return;
 		if (m_pending.size() >= PROF_PENDING_CAP) {
 			if (!m_prof_drop_logged) {
 				HUSK_ERROR("dispatch profiling: pending cap reached, dropping oldest");
@@ -872,8 +1126,8 @@ public:
 		for (unsigned d = 0; d < work_dim; ++d)
 			work_size *= global_work_size[d];
 		m_pending.push_back(PendingDispatch{
-			done, done_value, m_kernel_names[kernel.id - 1].c_str(), stream.id,
-			m_prof_sequence++,
+			std::move(m_last_timing), m_kernel_names[kernel.id - 1].c_str(),
+			stream.id, m_prof_sequence++,
 			global_work_offset ? global_work_offset[0] : 0, work_size });
 	}
 
@@ -894,14 +1148,19 @@ public:
 
 	int drain_dispatch_records(DispatchRecord* out, int capacity) override
 	{
-		/* Metal 4 timing needs a counter heap; report completion only. */
+		/* Profiled dispatches commit alone, so a buffer's feedback times
+		   are the dispatch's. */
 		int count = 0;
 		for (size_t i = 0; i < m_pending.size() && count < capacity; ) {
 			PendingDispatch& pending = m_pending[i];
-			if (pending.done.signaledValue < pending.done_value) {
+			const double end = pending.timing->end.load();
+			if (end == 0.0) {
 				++i;
 				continue;
 			}
+			const double start = pending.timing->start.load();
+			if (m_prof_base == 0.0)
+				m_prof_base = start;
 			DispatchRecord& record = out[count++];
 			record.kernel = pending.kernel;
 			record.stream = pending.stream;
@@ -909,8 +1168,8 @@ public:
 			record.work_offset = pending.work_offset;
 			record.work_size = pending.work_size;
 			record.queue_ns = 0;
-			record.start_ns = 0;
-			record.end_ns = 0;
+			record.start_ns = (uint64_t)((start - m_prof_base) * 1e9);
+			record.end_ns = (uint64_t)((end - m_prof_base) * 1e9);
 			m_pending.erase(m_pending.begin() + (long)i);
 		}
 		return count;
@@ -973,6 +1232,7 @@ public:
 		m_streams[slot].alive = true;
 		m_streams[slot].counter = 0;
 		m_streams[slot].event = nil;
+		m_streams[slot].queue = new_stream_queue();
 		m_streams[slot].pending_waits.clear();
 		return { ((uint64_t)m_streams[slot].generation << 32) | (uint64_t)(slot + 1) };
 	}
@@ -982,9 +1242,10 @@ public:
 		if (!stream) return;
 		StreamState* s = resolve_stream(stream, "release_stream");
 		if (!s) return;
-		wait_shared_event(s->event, s->counter);
+		wait_stream_submitted(*s);
 		s->alive = false;
 		s->event = nil;
+		s->queue = nil;
 		s->pending_waits.clear();
 		s->generation++;
 		m_free_stream_slots.push_back((uint32_t)(stream.id & 0xffffffffu) - 1);
@@ -994,6 +1255,10 @@ public:
 	{
 		StreamState* s = resolve_stream(stream, "record_event");
 		if (!s) return {};
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			submit_stream(*s, "batch");
+		}
 		uint32_t slot;
 		if (!m_free_event_slots.empty()) {
 			slot = m_free_event_slots.back();
@@ -1041,7 +1306,7 @@ public:
 	{
 		StreamState* s = resolve_stream(stream, "finish_stream");
 		if (!s) return;
-		wait_shared_event(s->event, s->counter);
+		wait_stream_submitted(*s);
 	}
 
 	/* ---- Buffers ---- */
@@ -1117,7 +1382,7 @@ public:
 		}
 		/* Shared storage: the bytes are host-visible once the default
 		   stream's work has landed. Wait with no lock held. */
-		wait_shared_event(m_default_stream.event, m_default_stream.counter);
+		wait_stream_submitted(m_default_stream);
 		if (is_sparse) {
 			read_sparse(buffer, data, size);
 			return;
@@ -1125,25 +1390,24 @@ public:
 		memcpy(data, buffer.contents, size);
 	}
 
-	/* Encode a copy or fill on its own command buffer, ordered after prior
-	   producers. Returns the timeline value the copy completes at. */
+	/* Encode a copy or fill on its own command buffer on the device
+	   queue, ordered after every stream. Returns the timeline value the
+	   copy completes at. */
 	uint64_t encode_blit(void (^body)(id<MTL4ComputeCommandEncoder>))
 	{
 		reclaim_retired();
-		DispatchContext* ctx = acquire_context();
+		submit_all_streams();
+		DispatchContext* ctx = &m_ctx_pool[acquire_context()];
 		residency_flush();
 		if (@available(macOS 26.0, *)) {
 			[ctx->command_buffer beginCommandBufferWithAllocator:ctx->allocator];
 			[ctx->command_buffer useResidencySet:m_residency];
 			id<MTL4ComputeCommandEncoder> encoder = [ctx->command_buffer computeCommandEncoder];
-			[encoder barrierAfterQueueStages:QUEUE_PRODUCER_STAGES
-			                    beforeStages:MTLStageBlit
-			               visibilityOptions:MTL4VisibilityOptionDevice];
 			body(encoder);
 			[encoder endEncoding];
 			[ctx->command_buffer endCommandBuffer];
 		}
-		return commit_context(ctx, nullptr, "blit");
+		return commit_context(ctx, nullptr, "blit").value;
 	}
 
 	void read_sparse(id<MTLBuffer> src, void* data, size_t size)
@@ -1203,7 +1467,7 @@ public:
 			        destinationOffset:offset size:size];
 		});
 		/* The staging buffer must outlive the copy; retire it. */
-		m_retired.push_back(RetiredBuffer{ staging, m_timeline_value });
+		retire_on_timeline(staging);
 		}
 		return true;
 	}
@@ -1240,6 +1504,7 @@ public:
 	{
 		if (!mem) return;
 		std::lock_guard<std::mutex> lock(m_mutex);
+		submit_all_streams();
 		BufferRecord* record = resolve_mem_record(mem, "release_buffer");
 		if (!record) return;
 		if (record->sparse) {
@@ -1250,7 +1515,7 @@ public:
 		}
 		/* GPU work committed before now may still read it; it leaves the
 		   residency set and is freed once the timeline passes. */
-		m_retired.push_back(RetiredBuffer{ record->buffer, m_timeline_value });
+		retire_on_timeline(record->buffer);
 		m_total_allocated -= record->held();
 		record->buffer = nil;
 		record->size = 0;
@@ -1343,6 +1608,14 @@ public:
 		return true;
 	}
 
+	/* m_mutex held. Mapping operations ran on the device queue; stamp
+	   the timeline so every stream's next commit orders after them. */
+	void mappings_done()
+	{
+		if (@available(macOS 26.0, *))
+			[m_queue signalEvent:m_timeline value:++m_timeline_value];
+	}
+
 	void map_chunk(BufferRecord& record, size_t i, uint32_t slab_index, uint32_t slot)
 	{
 		SparseSlab& slab = m_slabs[slab_index];
@@ -1394,8 +1667,10 @@ public:
 	{
 		size_t first, end;
 		std::lock_guard<std::mutex> lock(m_mutex);
+		submit_all_streams();
 		BufferRecord* record = resolve_sparse(mem, offset, size, &first, &end, "commit_buffer");
 		if (!record) return false;
+		device_queue_wait_streams();
 		bool ok = true;
 		for (size_t i = first; ok && i < end; ++i) {
 			if (record->sparse->committed[i])
@@ -1405,6 +1680,7 @@ public:
 			if (ok)
 				map_chunk(*record, i, slab_index, slot);
 		}
+		mappings_done();
 		return ok;
 	}
 
@@ -1412,11 +1688,14 @@ public:
 	{
 		size_t first, end;
 		std::lock_guard<std::mutex> lock(m_mutex);
+		submit_all_streams();
 		BufferRecord* record = resolve_sparse(mem, offset, size, &first, &end, "decommit_buffer");
 		if (!record) return false;
+		device_queue_wait_streams();
 		for (size_t i = first; i < end; ++i)
 			if (record->sparse->committed[i])
 				unmap_chunk(*record, i);
+		mappings_done();
 		release_empty_slabs();
 		return true;
 	}
@@ -1430,19 +1709,37 @@ public:
 
 	/* ---- Completion ---- */
 
-	void flush() override { /* commits are immediate */ }
+	void flush() override
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		submit_all_streams();
+	}
 
-	/* Snapshot the timeline under the lock, wait with it released so a
-	   worker's commit is never blocked behind a frame-thread wait. */
+	/* Submit open work and snapshot the timeline under the lock; wait
+	   with it released so a worker's commit is never blocked behind a
+	   frame-thread wait. */
 	uint64_t timeline_target()
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
+		submit_all_streams();
 		return m_timeline_value;
 	}
 
+	/* Every stream's work and every transfer. */
 	void finish() override
 	{
-		wait_shared_event(m_timeline, timeline_target());
+		std::vector<Fence> fences;
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			submit_all_streams();
+			fences.push_back(Fence{ m_default_stream.event, m_default_stream.counter });
+			for (const StreamState& st : m_streams)
+				if (st.alive)
+					fences.push_back(Fence{ st.event, st.counter });
+			fences.push_back(Fence{ m_timeline, m_timeline_value });
+		}
+		for (const Fence& f : fences)
+			wait_shared_event(f.event, f.value);
 		std::lock_guard<std::mutex> lock(m_mutex);
 		reclaim_retired();
 	}

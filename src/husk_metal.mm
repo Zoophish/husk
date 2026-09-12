@@ -746,6 +746,13 @@ public:
 	   method that creates transient Metal objects drains one — leaked
 	   command buffers otherwise accumulate per dispatch and keep their
 	   referenced resources alive. */
+	size_t kernel_max_local_size(Kernel kernel) override
+	{
+		KernelRecord* record = resolve_kernel(kernel, "kernel_max_local_size");
+		if (!record) return 0;
+		return (size_t)record->pipeline.maxTotalThreadsPerThreadgroup;
+	}
+
 	bool run_kernel(Kernel kernel, unsigned work_dim,
 	                const size_t* global_work_size,
 	                const size_t* local_work_size,

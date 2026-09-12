@@ -22,6 +22,9 @@ option(HUSK_BACKEND_OPENCL "Build the OpenCL backend" ON)
 option(HUSK_BACKEND_METAL "Build the Metal backend (macOS)" OFF)
 option(HUSK_BACKEND_CUDA "Build the CUDA backend" OFF)
 
+# extensions: include/husk/husk_<ext>.hpp, sources in src/ext
+option(HUSK_EXT_RT "Build the ray tracing extension (husk_rt.hpp)" OFF)
+
 if(NOT HUSK_BACKEND_OPENCL AND NOT HUSK_BACKEND_METAL AND NOT HUSK_BACKEND_CUDA)
     message(FATAL_ERROR "husk: no backend enabled")
 endif()
@@ -49,6 +52,7 @@ if(HUSK_BACKEND_OPENCL)
     target_sources(husk PRIVATE src/husk_opencl.cpp)
     target_compile_definitions(husk PRIVATE HUSK_HAVE_OPENCL)
     target_link_libraries(husk PUBLIC OpenCL::OpenCL)
+    husk_add_language(opencl EXT cl)
 endif()
 if(HUSK_BACKEND_METAL)
     enable_language(OBJCXX)
@@ -56,10 +60,15 @@ if(HUSK_BACKEND_METAL)
     target_compile_definitions(husk PRIVATE HUSK_HAVE_METAL)
     set_source_files_properties(src/husk_metal4.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
     target_link_libraries(husk PUBLIC "-framework Metal" "-framework Foundation")
+    # -fno-fast-math matches the runtime compile's MTLMathModeSafe
+    husk_add_language(msl EXT metal
+        COMPILE xcrun metal -fno-fast-math <SOURCE> -o <OUTPUT>
+        BINARY_EXT metallib)
 endif()
 if(HUSK_BACKEND_CUDA)
     target_sources(husk PRIVATE src/husk_cuda.cpp)
     target_compile_definitions(husk PRIVATE HUSK_HAVE_CUDA)
+    husk_add_language(cuda EXT cu)
     if(HUSK_EMBED_PROGRAMS)
         target_compile_definitions(husk PRIVATE HUSK_CUDA_NVRTC)
     endif()
@@ -72,6 +81,14 @@ if(HUSK_BACKEND_CUDA)
         "NVRTC library to load, e.g. libnvrtc.so.12 (empty: search common names)")
     if(HUSK_CUDA_NVRTC_LIB)
         target_compile_definitions(husk PRIVATE HUSK_CUDA_NVRTC_LIB="${HUSK_CUDA_NVRTC_LIB}")
+    endif()
+endif()
+if(HUSK_EXT_RT)
+    target_sources(husk PRIVATE src/ext/rt.cpp src/ext/rt_c.cpp)
+    target_compile_definitions(husk PUBLIC HUSK_EXT_RT)
+    if(HUSK_BACKEND_METAL)
+        target_sources(husk PRIVATE src/ext/rt_metal.mm)
+        set_source_files_properties(src/ext/rt_metal.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
     endif()
 endif()
 if(UNIX AND NOT APPLE)
@@ -87,6 +104,12 @@ if(HUSK_BUILD_TESTS)
     husk_add_program(vec_ops
         SOURCE tests/kernels/vec_ops.cl
         INCLUDE_DIRS tests/kernels)
+    husk_add_program(rt_probe
+        SOURCE tests/kernels/rt_probe.cl
+        INCLUDE_DIRS tests/kernels)
+    if(HUSK_BACKEND_METAL)
+        husk_native_includes(msl tests/kernels/msl)
+    endif()
 
     # directory loaders read per-backend translations; .bin caches land
     # in the build tree, not the source tree

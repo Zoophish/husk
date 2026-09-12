@@ -1,3 +1,4 @@
+#define HUSK_KERNEL 1
 #define float2(...) ((float2)(__VA_ARGS__))
 #define float3(...) ((float3)(__VA_ARGS__))
 #define float4(...) ((float4)(__VA_ARGS__))

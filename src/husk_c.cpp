@@ -149,6 +149,21 @@ bool husk_run_kernel(husk_device* device, husk_kernel kernel, unsigned work_dim,
 
 /* ---- Profiling ---- */
 
+bool husk_run_kernel_indirect(husk_device* device, husk_kernel kernel,
+                              unsigned work_dim, husk_buffer args, size_t offset,
+                              const size_t* max_global_work_size,
+                              const size_t* local_work_size,
+                              husk_stream stream)
+{
+	return cpp(device)->run_kernel_indirect(cpp(kernel), work_dim, cpp(args),
+		offset, max_global_work_size, local_work_size, cpp(stream));
+}
+
+size_t husk_kernel_max_local_size(husk_device* device, husk_kernel kernel)
+{
+	return cpp(device)->kernel_max_local_size(cpp(kernel));
+}
+
 bool husk_set_dispatch_profiling(husk_device* device, bool enabled)
 {
 	return cpp(device)->set_dispatch_profiling(enabled);

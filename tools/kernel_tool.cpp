@@ -3,8 +3,14 @@
    rewrites __kernel entry signatures where the target needs it, and
    emits plain text or an embeddable byte array.
 
-   kernel_tool <input.cl> [-I <dir>]... --lang <opencl|msl|cuda>
-               (--name <symbol> | --text) -o <output>            */
+   kernel_tool <input.cl> [-I <dir>]... [--native <dir>]...
+               --lang <opencl|msl|cuda> (--name <symbol> | --text)
+               -o <output>
+
+   Native roots hold the target language's replacements for portable
+   includes, mirroring the include tree: "rt/query.cl" resolves to
+   <root>/rt/query.cl when that exists. A replacement stands in for
+   the portable file entirely.                                       */
 
 #include <cctype>
 #include <cstdio>
@@ -26,8 +32,13 @@ static std::string read_file(const std::string& path)
 }
 
 static std::string find_include(const std::string& name, const std::string& from_dir,
+                                const std::vector<std::string>& native_dirs,
                                 const std::vector<std::string>& include_dirs)
 {
+	for (const std::string& dir : native_dirs) {
+		if (std::filesystem::exists(dir + "/" + name))
+			return dir + "/" + name;
+	}
 	if (std::filesystem::exists(from_dir + "/" + name))
 		return from_dir + "/" + name;
 	for (const std::string& dir : include_dirs) {
@@ -42,6 +53,7 @@ static std::string find_include(const std::string& name, const std::string& from
    (parameter blocks) and splice at every occurrence. Relative includes
    resolve against the including file's directory, then the -I list. */
 static bool resolve_includes(const std::string& path,
+                             const std::vector<std::string>& native_dirs,
                              const std::vector<std::string>& include_dirs,
                              std::vector<std::string>& visited,
                              std::string& out)
@@ -70,7 +82,8 @@ static bool resolve_includes(const std::string& path,
 			if (quote_close != std::string::npos) {
 				const std::string name =
 					line.substr(quote_open + 1, quote_close - quote_open - 1);
-				std::string include_path = find_include(name, from_dir, include_dirs);
+				std::string include_path =
+					find_include(name, from_dir, native_dirs, include_dirs);
 				if (include_path.empty()) {
 					fprintf(stderr, "kernel_tool: cannot resolve #include \"%s\" from %s\n",
 						name.c_str(), path.c_str());
@@ -88,7 +101,8 @@ static bool resolve_includes(const std::string& path,
 						content.find("#ifndef") != std::string::npos;
 					if (guarded)
 						visited.push_back(include_path);
-					if (!resolve_includes(include_path, include_dirs, visited, out))
+					if (!resolve_includes(include_path, native_dirs, include_dirs,
+					                      visited, out))
 						return false;
 				}
 				inlined = true;
@@ -380,6 +394,7 @@ int main(int argc, char** argv)
 {
 	std::string input, output, lang, symbol;
 	std::vector<std::string> include_dirs;
+	std::vector<std::string> native_dirs;
 	bool text = false;
 	bool profile = false;
 
@@ -387,6 +402,8 @@ int main(int argc, char** argv)
 		const char* arg = argv[i];
 		if (strcmp(arg, "-I") == 0 && i + 1 < argc)
 			include_dirs.push_back(argv[++i]);
+		else if (strcmp(arg, "--native") == 0 && i + 1 < argc)
+			native_dirs.push_back(argv[++i]);
 		else if (strcmp(arg, "--lang") == 0 && i + 1 < argc)
 			lang = argv[++i];
 		else if (strcmp(arg, "--name") == 0 && i + 1 < argc)
@@ -407,14 +424,14 @@ int main(int argc, char** argv)
 	if (input.empty() || output.empty() ||
 	    (lang != "opencl" && lang != "msl" && lang != "cuda") ||
 	    (!text && symbol.empty())) {
-		fprintf(stderr, "usage: kernel_tool <input.cl> [-I <dir>]... "
+		fprintf(stderr, "usage: kernel_tool <input.cl> [-I <dir>]... [--native <dir>]... "
 			"--lang <opencl|msl|cuda> (--name <symbol> | --text) -o <output>\n");
 		return 2;
 	}
 
 	std::string resolved;
 	std::vector<std::string> visited;
-	if (!resolve_includes(input, include_dirs, visited, resolved))
+	if (!resolve_includes(input, native_dirs, include_dirs, visited, resolved))
 		return 1;
 
 	std::string check_error;

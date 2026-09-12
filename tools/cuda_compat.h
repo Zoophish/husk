@@ -1,4 +1,4 @@
-#define __OPENCL_VERSION__ 120
+#define HUSK_KERNEL 1
 #define __kernel extern "C" __global__
 #define __global
 #define __constant const
@@ -211,7 +211,16 @@ inline int atomic_inc(volatile int* p) { return atomicAdd((int*)p, 1); }
 inline uint atomic_add(volatile uint* p, uint v) { return atomicAdd((uint*)p, v); }
 inline int atomic_add(volatile int* p, int v) { return atomicAdd((int*)p, v); }
 inline uint atomic_or(volatile uint* p, uint v) { return atomicOr((uint*)p, v); }
+inline uint atomic_min(volatile uint* p, uint v) { return atomicMin((uint*)p, v); }
+inline int atomic_min(volatile int* p, int v) { return atomicMin((int*)p, v); }
 inline uint clz(uint x) { return (uint)__clz((int)x); }
+#define HUSK_HAVE_SUB_GROUPS 1
+inline uint sub_group_reduce_add(uint v)
+{
+	const unsigned mask = __activemask();
+	for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(mask, v, o);
+	return v;
+}
 #ifndef HUSK_PROF
 #define HUSK_PROF 0
 #define HUSK_PROF_ADD(zone, count)

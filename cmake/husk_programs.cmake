@@ -1,5 +1,21 @@
 # Kernel program embedding.
 #
+#   husk_add_language(<name> EXT <ext> [COMPILE <command>... BINARY_EXT <ext>])
+#       Declares a target language of the kernel tool: <name> is its
+#       --lang value, its compat header stem (tools/<name>_compat.h) and
+#       the ProgramDesc field it fills; EXT is the extension of staged
+#       translations. COMPILE runs an offline compiler over each staged
+#       translation, <SOURCE> and <OUTPUT> standing for the paths, and
+#       BINARY_EXT names what it produces. Each backend declares its
+#       language beside its sources.
+#
+#   husk_native_includes(<lang> <dir>...)
+#       Roots of a language's native replacements for portable
+#       includes. Each mirrors the include tree: translating for <lang>
+#       resolves "rt/query.cl" to <dir>/rt/query.cl when that exists,
+#       ahead of every other search path. A replacement stands in for
+#       the portable file entirely.
+#
 #   husk_add_program(<name> SOURCE <file.cl> [INCLUDE_DIRS <dir>...])
 #       Declares a kernel program. The source is preprocessed at build
 #       time (quoted includes resolved against INCLUDE_DIRS and the
@@ -18,6 +34,12 @@
 #
 #           #include "husk_programs.h"
 #           device->get_kernel(husk_programs::<name>, "<kernel>");
+#
+#   husk_stage_programs(<dir> TARGET <name> [OUTPUTS <var>])
+#       Translates every declared program for each declared language
+#       into <dir> for directory loading, running the language's
+#       offline compiler where it has one. Building <name> refreshes
+#       anything edited; OUTPUTS receives the paths.
 
 # Program source directory applied by load_programs(table): relative
 # paths resolve against the module's directory at runtime. Configure it
@@ -30,14 +52,42 @@ set(HUSK_PROGRAM_DIRECTORY "" CACHE STRING
 # enable embedded sources
 option(HUSK_EMBED_PROGRAMS "Embed declared kernel programs in the target" ON)
 
-# Cached so the generation functions resolve these from any calling
-# scope (husk is usually an add_subdirectory of the consumer).
-set(HUSK_TOOLS_DIR "${CMAKE_CURRENT_LIST_DIR}/../tools" CACHE INTERNAL "")
-if(HUSK_PROFILE)
-	set(HUSK_KERNEL_TOOL_PROFILE_ARG --profile CACHE INTERNAL "")
-else()
-	set(HUSK_KERNEL_TOOL_PROFILE_ARG "" CACHE INTERNAL "")
-endif()
+# The generation functions run from the consumer's scope (husk is
+# usually an add_subdirectory), so their state lives in global properties.
+set_property(GLOBAL PROPERTY HUSK_TOOLS_DIR "${CMAKE_CURRENT_LIST_DIR}/../tools")
+
+# ProgramDesc (husk.hpp) carries one source field per language, in this
+# order; a language must have a field before it can be declared.
+set_property(GLOBAL PROPERTY HUSK_PROGRAM_DESC_LANGUAGES opencl msl cuda)
+
+function(husk_add_language name)
+	cmake_parse_arguments(ARG "" "EXT;BINARY_EXT" "COMPILE" ${ARGN})
+	get_property(desc_languages GLOBAL PROPERTY HUSK_PROGRAM_DESC_LANGUAGES)
+	if(NOT name IN_LIST desc_languages)
+		message(FATAL_ERROR "husk_add_language(${name}): ProgramDesc has no field for it")
+	endif()
+	if(NOT ARG_EXT)
+		message(FATAL_ERROR "husk_add_language(${name}): EXT is required")
+	endif()
+	if(ARG_COMPILE AND NOT ARG_BINARY_EXT)
+		message(FATAL_ERROR "husk_add_language(${name}): COMPILE needs BINARY_EXT")
+	endif()
+	set_property(GLOBAL APPEND PROPERTY HUSK_LANGUAGES "${name}")
+	set_property(GLOBAL PROPERTY HUSK_LANGUAGE_${name}_EXT "${ARG_EXT}")
+	set_property(GLOBAL PROPERTY HUSK_LANGUAGE_${name}_COMPILE "${ARG_COMPILE}")
+	set_property(GLOBAL PROPERTY HUSK_LANGUAGE_${name}_BINARY_EXT "${ARG_BINARY_EXT}")
+endfunction()
+
+function(husk_native_includes lang)
+	get_property(languages GLOBAL PROPERTY HUSK_LANGUAGES)
+	if(NOT lang IN_LIST languages)
+		message(FATAL_ERROR "husk_native_includes(${lang}): no such language declared")
+	endif()
+	foreach(dir ${ARGN})
+		get_filename_component(dir "${dir}" ABSOLUTE)
+		set_property(GLOBAL APPEND PROPERTY HUSK_LANGUAGE_${lang}_NATIVE_DIRS "${dir}")
+	endforeach()
+endfunction()
 
 function(husk_add_program name)
 	cmake_parse_arguments(ARG "" "SOURCE" "INCLUDE_DIRS" ${ARGN})
@@ -78,10 +128,51 @@ function(husk_add_programs)
 	endif()
 endfunction()
 
-# husk_stage_programs(<dir> TARGET <name> [OUTPUTS <var>])
-#     Translates every declared program for each enabled backend into
-#     <dir> for directory loading. Building <name> refreshes the
-#     translations of anything edited; OUTPUTS receives the paths.
+# One run of the kernel tool: <program> translated for <lang> into
+# <out>, as a byte array named NAME or as plain text without it.
+function(_husk_translate program lang out)
+	cmake_parse_arguments(ARG "" "NAME" "" ${ARGN})
+	get_property(source GLOBAL PROPERTY HUSK_PROGRAM_${program}_SOURCE)
+	get_property(include_dirs GLOBAL PROPERTY HUSK_PROGRAM_${program}_INCLUDE_DIRS)
+	get_property(native_dirs GLOBAL PROPERTY HUSK_LANGUAGE_${lang}_NATIVE_DIRS)
+	get_property(tools_dir GLOBAL PROPERTY HUSK_TOOLS_DIR)
+
+	set(include_args "")
+	set(deps "${source}")
+	foreach(dir ${native_dirs})
+		list(APPEND include_args --native "${dir}")
+		file(GLOB_RECURSE dir_files CONFIGURE_DEPENDS "${dir}/*.h" "${dir}/*.cl")
+		list(APPEND deps ${dir_files})
+	endforeach()
+	foreach(dir ${include_dirs})
+		list(APPEND include_args -I "${dir}")
+		file(GLOB_RECURSE dir_files CONFIGURE_DEPENDS "${dir}/*.h" "${dir}/*.cl")
+		list(APPEND deps ${dir_files})
+	endforeach()
+
+	set(profile_arg "")
+	if(HUSK_PROFILE)
+		set(profile_arg --profile)
+	endif()
+	if(ARG_NAME)
+		set(emit --name ${ARG_NAME})
+		set(comment "Embedding kernel program ${program} (${lang})")
+	else()
+		set(emit --text)
+		set(comment "Translating ${program} (${lang})")
+	endif()
+
+	get_filename_component(out_dir "${out}" DIRECTORY)
+	add_custom_command(
+		OUTPUT "${out}"
+		COMMAND ${CMAKE_COMMAND} -E make_directory "${out_dir}"
+		COMMAND husk_kernel_tool "${source}" ${include_args}
+			--lang ${lang} ${emit} ${profile_arg} -o "${out}"
+		DEPENDS ${deps} "${tools_dir}/${lang}_compat.h" husk_kernel_tool
+		COMMENT "${comment}"
+		VERBATIM)
+endfunction()
+
 function(husk_stage_programs dir)
 	cmake_parse_arguments(ARG "" "TARGET;OUTPUTS" "" ${ARGN})
 	if(NOT ARG_TARGET)
@@ -92,55 +183,29 @@ function(husk_stage_programs dir)
 		message(FATAL_ERROR "husk_stage_programs: no programs declared")
 	endif()
 	list(REMOVE_DUPLICATES programs)
-
-	set(langs "")
-	if(HUSK_BACKEND_OPENCL)
-		list(APPEND langs "opencl.cl")
-	endif()
-	if(HUSK_BACKEND_METAL)
-		list(APPEND langs "msl.metal")
-	endif()
-	if(HUSK_BACKEND_CUDA)
-		list(APPEND langs "cuda.cu")
-	endif()
+	get_property(languages GLOBAL PROPERTY HUSK_LANGUAGES)
 
 	set(outputs "")
 	foreach(name ${programs})
-		get_property(source GLOBAL PROPERTY HUSK_PROGRAM_${name}_SOURCE)
-		get_property(include_dirs GLOBAL PROPERTY HUSK_PROGRAM_${name}_INCLUDE_DIRS)
-		set(include_args "")
-		set(deps "${source}")
-		foreach(inc ${include_dirs})
-			list(APPEND include_args -I "${inc}")
-			file(GLOB_RECURSE dir_files CONFIGURE_DEPENDS "${inc}/*.h" "${inc}/*.cl")
-			list(APPEND deps ${dir_files})
-		endforeach()
-
-		foreach(lang_ext ${langs})
-			string(REPLACE "." ";" lang_ext_pair "${lang_ext}")
-			list(GET lang_ext_pair 0 lang)
-			list(GET lang_ext_pair 1 ext)
+		foreach(lang ${languages})
+			get_property(ext GLOBAL PROPERTY HUSK_LANGUAGE_${lang}_EXT)
 			set(out "${dir}/${name}.${ext}")
-			add_custom_command(
-				OUTPUT "${out}"
-				COMMAND ${CMAKE_COMMAND} -E make_directory "${dir}"
-				COMMAND husk_kernel_tool "${source}" ${include_args}
-					--lang ${lang} --text ${HUSK_KERNEL_TOOL_PROFILE_ARG}
-					-o "${out}"
-				DEPENDS ${deps} "${HUSK_TOOLS_DIR}/${lang}_compat.h" husk_kernel_tool
-				COMMENT "Translating ${name}.${ext}"
-				VERBATIM)
+			_husk_translate(${name} ${lang} "${out}")
 			list(APPEND outputs "${out}")
 
-			if(lang STREQUAL "msl")
-				set(lib "${dir}/${name}.metallib")
+			get_property(compile GLOBAL PROPERTY HUSK_LANGUAGE_${lang}_COMPILE)
+			if(compile)
+				get_property(binary_ext GLOBAL PROPERTY HUSK_LANGUAGE_${lang}_BINARY_EXT)
+				set(binary "${dir}/${name}.${binary_ext}")
+				string(REPLACE "<SOURCE>" "${out}" compile "${compile}")
+				string(REPLACE "<OUTPUT>" "${binary}" compile "${compile}")
 				add_custom_command(
-					OUTPUT "${lib}"
-					COMMAND xcrun metal -fno-fast-math "${out}" -o "${lib}"
+					OUTPUT "${binary}"
+					COMMAND ${compile}
 					DEPENDS "${out}"
-					COMMENT "Compiling ${name}.metallib"
+					COMMENT "Compiling ${name}.${binary_ext}"
 					VERBATIM)
-				list(APPEND outputs "${lib}")
+				list(APPEND outputs "${binary}")
 			endif()
 		endforeach()
 	endforeach()
@@ -161,6 +226,8 @@ function(husk_embed_programs target)
 			"directory set at runtime")
 	endif()
 	list(REMOVE_DUPLICATES programs)
+	get_property(languages GLOBAL PROPERTY HUSK_LANGUAGES)
+	get_property(desc_languages GLOBAL PROPERTY HUSK_PROGRAM_DESC_LANGUAGES)
 
 	set(gen_dir "${CMAKE_CURRENT_BINARY_DIR}/husk_generated")
 	file(MAKE_DIRECTORY "${gen_dir}")
@@ -170,63 +237,23 @@ function(husk_embed_programs target)
 	set(source_defs "")
 	set(table_entries "")
 	foreach(name ${programs})
-		get_property(source GLOBAL PROPERTY HUSK_PROGRAM_${name}_SOURCE)
-		get_property(include_dirs GLOBAL PROPERTY HUSK_PROGRAM_${name}_INCLUDE_DIRS)
-
-		set(include_args "")
-		set(deps "${source}")
-		foreach(dir ${include_dirs})
-			list(APPEND include_args -I "${dir}")
-			file(GLOB_RECURSE dir_files CONFIGURE_DEPENDS "${dir}/*.h" "${dir}/*.cl")
-			list(APPEND deps ${dir_files})
+		# one initialiser per ProgramDesc source field, in struct order
+		set(fields "")
+		foreach(lang ${desc_languages})
+			set(field "nullptr")
+			if(HUSK_EMBED_PROGRAMS AND lang IN_LIST languages)
+				set(inl "${gen_dir}/${name}_${lang}.inl")
+				_husk_translate(${name} ${lang} "${inl}" NAME ${name}_${lang})
+				list(APPEND inl_files "${inl}")
+				string(APPEND source_defs "#include \"${name}_${lang}.inl\"\n")
+				set(field "(const char*)${name}_${lang}")
+			endif()
+			string(APPEND fields "${field}, ")
 		endforeach()
-
-		set(opencl_field "nullptr")
-		set(msl_field "nullptr")
-		if(HUSK_EMBED_PROGRAMS AND HUSK_BACKEND_OPENCL)
-			set(inl "${gen_dir}/${name}_opencl.inl")
-			add_custom_command(
-				OUTPUT "${inl}"
-				COMMAND husk_kernel_tool "${source}" ${include_args}
-					--lang opencl --name ${name}_opencl ${HUSK_KERNEL_TOOL_PROFILE_ARG} -o "${inl}"
-				DEPENDS ${deps} "${HUSK_TOOLS_DIR}/opencl_compat.h" husk_kernel_tool
-				COMMENT "Embedding kernel program ${name} (opencl)"
-				VERBATIM)
-			list(APPEND inl_files "${inl}")
-			string(APPEND source_defs "#include \"${name}_opencl.inl\"\n")
-			set(opencl_field "(const char*)${name}_opencl")
-		endif()
-		if(HUSK_EMBED_PROGRAMS AND HUSK_BACKEND_METAL)
-			set(inl "${gen_dir}/${name}_msl.inl")
-			add_custom_command(
-				OUTPUT "${inl}"
-				COMMAND husk_kernel_tool "${source}" ${include_args}
-					--lang msl --name ${name}_msl ${HUSK_KERNEL_TOOL_PROFILE_ARG} -o "${inl}"
-				DEPENDS ${deps} "${HUSK_TOOLS_DIR}/msl_compat.h" husk_kernel_tool
-				COMMENT "Embedding kernel program ${name} (msl)"
-				VERBATIM)
-			list(APPEND inl_files "${inl}")
-			string(APPEND source_defs "#include \"${name}_msl.inl\"\n")
-			set(msl_field "(const char*)${name}_msl")
-		endif()
-		set(cuda_field "nullptr")
-		if(HUSK_EMBED_PROGRAMS AND HUSK_BACKEND_CUDA)
-			set(inl "${gen_dir}/${name}_cuda.inl")
-			add_custom_command(
-				OUTPUT "${inl}"
-				COMMAND husk_kernel_tool "${source}" ${include_args}
-					--lang cuda --name ${name}_cuda ${HUSK_KERNEL_TOOL_PROFILE_ARG} -o "${inl}"
-				DEPENDS ${deps} "${HUSK_TOOLS_DIR}/cuda_compat.h" husk_kernel_tool
-				COMMENT "Embedding kernel program ${name} (cuda)"
-				VERBATIM)
-			list(APPEND inl_files "${inl}")
-			string(APPEND source_defs "#include \"${name}_cuda.inl\"\n")
-			set(cuda_field "(const char*)${name}_cuda")
-		endif()
 
 		string(APPEND header_decls "extern const husk::ProgramDesc ${name};\n")
 		string(APPEND source_defs
-			"const husk::ProgramDesc ${name} = { \"${name}\", ${opencl_field}, ${msl_field}, ${cuda_field}, nullptr, 0 };\n\n")
+			"const husk::ProgramDesc ${name} = { \"${name}\", ${fields}nullptr, 0 };\n\n")
 		string(APPEND table_entries "\t&${name},\n")
 	endforeach()
 

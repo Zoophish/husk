@@ -37,6 +37,8 @@ target_link_libraries(my_app PRIVATE husk)
 # glob the kernel sources
 file(GLOB KERNEL_SOURCES CONFIGURE_DEPENDS kernels/*.cl)
 husk_add_programs(SOURCES ${KERNEL_SOURCES} INCLUDE_DIRS kernels)
+# Metal-only code: kernels/msl/<path> replaces kernels/<path> in Metal translations
+husk_native_includes(msl kernels/msl)
 husk_embed_programs(my_app)
 ```
 
@@ -133,6 +135,8 @@ Conventions:
 
 - every pointer carries an explicit address-space qualifier
 - vector literals use the constructor form
+- a header shared with the host tests `HUSK_KERNEL`, which every
+  backend defines for kernel code
 - device pointers are always valid, so lookups that can miss return
   an offset with a sentinel value
 
@@ -144,7 +148,8 @@ Conventions:
 | Address spaces | `__global` `__constant` `__local` `__private` |
 | Work-item queries | `get_global_id` `get_local_id` `get_group_id` `get_local_size` |
 | Synchronisation | `barrier(CLK_LOCAL_MEM_FENCE)` `barrier(CLK_GLOBAL_MEM_FENCE)` |
-| Atomics (32-bit) | `atomic_inc` `atomic_add` `atomic_or` |
+| Atomics (32-bit) | `atomic_inc` `atomic_add` `atomic_or` `atomic_min` |
+| Sub-groups | `sub_group_reduce_add` (Metal and CUDA, which define `HUSK_HAVE_SUB_GROUPS`) |
 | Vector constructors | `float2` `float3` `float4` `int4` |
 | Half storage | `vload_half` `vstore_half` |
 | Bit casts | `as_float` `as_uint` |

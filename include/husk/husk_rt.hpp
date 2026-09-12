@@ -1,0 +1,49 @@
+#pragma once
+/* Ray tracing acceleration structures (HUSK_EXT_RT). A kernel reaches
+   a structure through its handle, written into an ordinary buffer. */
+
+#include "husk/husk.hpp"
+
+namespace husk { namespace rt {
+
+struct Accel {
+	uint64_t id = 0;
+	explicit operator bool() const { return id != 0; }
+	bool operator==(Accel other) const { return id == other.id; }
+	bool operator!=(Accel other) const { return id != other.id; }
+};
+
+enum class GeometryKind { TRIANGLES, AABBS };
+
+/* Positions are three floats, boxes six (min then max); stride 0 is
+   packed. Without indices, triangles take consecutive positions. */
+struct Geometry {
+	GeometryKind kind = GeometryKind::TRIANGLES;
+	Buffer   data = {};
+	size_t   data_offset = 0;
+	size_t   stride = 0;
+	Buffer   indices = {};      /* packed uint32 triples; TRIANGLES only */
+	size_t   index_offset = 0;
+	unsigned count = 0;         /* triangles or boxes */
+	bool     opaque = true;     /* candidates need no filtering in the kernel */
+};
+
+struct Instance {
+	float    transform[12] = { 1, 0, 0,  0, 1, 0,  0, 0, 1,  0, 0, 0 };  /* 3x4 affine, column-major */
+	unsigned blas = 0;          /* index into build_tlas's list */
+	unsigned mask = 0xffu;
+	unsigned user_id = 0;
+};
+
+bool available(Device& device);
+
+/* Builds queue on the stream like dispatches. */
+Accel build_blas(Device& device, const Geometry* geometry, int count, Stream stream = {});
+Accel build_tlas(Device& device, const Instance* instances, int count,
+                 const Accel* blas, int blas_count, Stream stream = {});
+
+uint64_t handle(Device& device, Accel accel);
+
+void release(Device& device, Accel accel);
+
+} } /* namespace husk::rt */

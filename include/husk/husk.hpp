@@ -230,6 +230,22 @@ public:
 		const size_t* global_work_offset = nullptr,
 		Stream stream = {});
 
+	/* Indirect dispatch: the threadgroup counts (three uint32, one per
+	   dimension) are read from args at offset on the device, at the
+	   given local size. A backend without indirect dispatch launches
+	   max_global_work_size instead, so kernels must bound themselves. */
+	bool run_kernel_indirect(
+		Kernel kernel,
+		unsigned work_dim,
+		Buffer args,
+		size_t offset,
+		const size_t* max_global_work_size,
+		const size_t* local_work_size,
+		Stream stream = {});
+
+	/* Largest local size the kernel may launch with. */
+	size_t kernel_max_local_size(Kernel kernel);
+
 	/* ---- Dispatch profiling ---- */
 
 	/* Time every subsequent dispatch on the device. Pending records
@@ -342,6 +358,7 @@ public:
 
 private:
 	friend class Runtime;
+	friend BackendDevice* device_backend(Device& device);
 	Device();
 
 	class ProfDump;

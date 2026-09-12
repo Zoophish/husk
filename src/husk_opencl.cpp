@@ -953,6 +953,16 @@ public:
 		return true;
 	}
 
+	size_t kernel_max_local_size(Kernel kernel) override
+	{
+		cl_kernel clk = resolve_kernel(kernel, "kernel_max_local_size");
+		if (!clk) return 0;
+		size_t size = 0;
+		clGetKernelWorkGroupInfo(clk, m_device, CL_KERNEL_WORK_GROUP_SIZE,
+		                         sizeof(size), &size, nullptr);
+		return size;
+	}
+
 	bool run_kernel(Kernel kernel, unsigned work_dim,
 	                const size_t* global_work_size,
 	                const size_t* local_work_size,

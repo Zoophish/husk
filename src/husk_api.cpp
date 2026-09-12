@@ -262,6 +262,11 @@ public:
 
 Device::Device() : imp(nullptr) {}
 
+BackendDevice* device_backend(Device& device)
+{
+	return device.imp;
+}
+
 void Device::init_prof_dump()
 {
 	const char* path = getenv("HUSK_PROF_DUMP");
@@ -364,6 +369,24 @@ bool Device::run_kernel(
 {
 	return imp->run_kernel(kernel, work_dim,
 		global_work_size, local_work_size, global_work_offset, stream);
+}
+
+bool Device::run_kernel_indirect(
+	Kernel kernel,
+	unsigned work_dim,
+	Buffer args,
+	size_t offset,
+	const size_t* max_global_work_size,
+	const size_t* local_work_size,
+	Stream stream)
+{
+	return imp->run_kernel_indirect(kernel, work_dim, args, offset,
+		max_global_work_size, local_work_size, stream);
+}
+
+size_t Device::kernel_max_local_size(Kernel kernel)
+{
+	return imp->kernel_max_local_size(kernel);
 }
 
 bool Device::set_dispatch_profiling(bool enabled)

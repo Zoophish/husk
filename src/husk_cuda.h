@@ -13,7 +13,7 @@ typedef unsigned long long CUdeviceptr;
 namespace husk { namespace cuda {
 
 /* One dispatch of an entry the launcher claims; arguments packed as
-   the dialect lays out the entry's parameter struct. */
+   the kernel tool lays out the entry's parameter struct. */
 struct Launch {
 	const char* program;
 	const char* kernel;
@@ -54,6 +54,9 @@ public:
 
 	/* Copy in order with the stream's work. */
 	virtual bool upload(CUdeviceptr dst, const void* data, size_t bytes, Stream stream) = 0;
+
+	/* The data is valid after the stream finishes. */
+	virtual bool download(void* data, CUdeviceptr src, size_t bytes, Stream stream) = 0;
 
 	/* Free once the stream's submitted work completes; the null stream
 	   waits for every stream. */

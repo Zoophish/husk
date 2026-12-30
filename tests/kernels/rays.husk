@@ -1,0 +1,14 @@
+/* Ray queries. */
+#include "rays.h"
+
+__kernel_rt void trace(__global const rt_accel* scene, __global const Ray* rays,
+                       __global Result* results, const uint mask, const float tmax)
+{
+	const uint i = get_global_id(0);
+	const rt_ray ray = { rays[i].origin, 0.0f, rays[i].direction, tmax };
+	rt_hit hit = { 0.0f, float2(0.0f), 0u, 0u, 0u };
+	uint found;
+	found = rt_nearest(scene, ray, mask, hit) ? 1u : 0u;
+	found |= rt_any(scene, ray, mask) ? 2u : 0u;
+	store(&results[i], hit, found, 0u);
+}

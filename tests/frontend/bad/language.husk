@@ -1,0 +1,33 @@
+/* C++ features that some targets lack. */
+
+struct Shape {
+	virtual float area();                           // error: virtual functions are not supported
+	int xy;                                         // error: field 'xy' has the same name as a swizzle
+};
+
+__global int counter;                               // error: program scope variable must reside in constant
+float half_of(float x) { return x * 0.5; }          // error: needs an f suffix
+float index() { return (float)get_global_id(0); }   // error: get_global_id() can only be called in a kernel
+
+float even(uint n);
+float odd(uint n) { return n ? even(n - 1) : 0.0f; }    // error: 'odd' is recursive
+float even(uint n) { return n ? odd(n - 1) : 1.0f; }    // error: 'even' is recursive
+
+/* expanded at compile time */
+template<int N> int sum(int x) { return x + sum<N - 1>(x); }
+template<> int sum<0>(int x) { return 0; }
+
+kernel void unmarked(__global float* out) {}        // error: 'kernel' is not supported; write __kernel
+
+__kernel void language(__global float* out, const float3 v, const float4 w)
+{
+	double d;                                       // error: use of type 'double'
+	__private int* p = new int;                           // error: 'default new' is not supported
+	throw 1;                                        // error: cannot use 'throw'
+	const auto f = [](float x) { return x; };       // error: lambdas are not supported
+	const float3 a = (float3)(1.0f, 2.0f, 3.0f);    // error: write float3(...)
+	const float3 b = v.zyx;                         // error: swizzle .zyx is not supported
+	const float2 c = w.xz + w.zw;
+	out[0] = sinpi(1.0f);                           // error: use of undeclared identifier 'sinpi'
+	out[1] = (float)sum<4>(1) + a.x + b.x + c.x + f(1.0f);
+}

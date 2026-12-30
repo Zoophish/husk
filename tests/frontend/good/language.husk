@@ -1,0 +1,69 @@
+/* Supported language features, compiled for each target. */
+#include "shapes.h"
+
+#define FIRST_TWO(v) (v).xy
+
+namespace scene {
+
+struct Item {
+	float3 position;
+	float weight;
+	uint id;
+
+	float doubled() const { return 2.0f * weight; }
+	__private Item& operator+=(__private const Item& other)
+	{
+		position += other.position;
+		return *this;
+	}
+};
+
+template<typename T> T lerp(T a, T b, float t) { return a + (b - a) * t; }
+
+} /* namespace scene */
+
+using scene::Item;
+
+__constant float TABLE[2] = { 1.0f, 2.0f };
+constexpr uint next(uint n) { return n + 1; }
+
+template<uint N> struct Stack {
+	float data[N];
+	uint top;
+	void push(float x) { data[top++] = x; }
+	float pop() { return data[--top]; }
+};
+
+/* any address space */
+template<typename Pointer> float first(Pointer p) { return p[0]; }
+
+float triangle_area(float side) { return triangle_area(side, side); }
+
+__kernel void language(__global const Item* items, __global float* out, const Item item, float scale)
+{
+	const uint i = get_global_id(0);
+	__local uint count;
+	__local float tile[8], other[8];
+
+	Stack<8> stack = {};
+	stack.push(Item(items[i]).doubled() + item.weight);
+
+	Item sum = items[i];
+	sum += item;
+	__private float3& position = sum.position;
+	position.yz *= 2.0f;
+
+	atomic_add(&count, 1u);
+	barrier(CLK_LOCAL_MEM_FENCE);
+	tile[0] = other[0] = (float)atomic_cmpxchg(&count, 1u, 2u);
+
+	const float3 middle = scene::lerp(position, float3(1.0f), 0.5f);
+	const float2 plane = max(FIRST_TWO(middle), 0.0f) + pow(middle.xz, 2.0f)
+		+ smoothstep(float2(0.0f), float2(1.0f), middle.yz);
+	uint2 bits = uint2(i, next(i));
+	bits.x ^= 3u;
+	bits = (bits >> 1u) & uint2(255u);
+	scale *= first(TABLE) + first(tile) + first(out);
+	out[i] = scale + stack.pop() + plane.x + (float)bits.x + triangle_area(length(middle))
+		+ as_float(clz(i) + popcount(i)) + vload_half(0, (__global const half*)out);
+}

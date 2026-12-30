@@ -1,5 +1,6 @@
 #include "backend.h"
 #include "husk_metal.h"
+#include "platform.h"
 
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
@@ -14,8 +15,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unistd.h>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace husk {
@@ -33,6 +34,17 @@ static constexpr size_t SPARSE_SLAB_BYTES  = 64u << 20;
 /* Argument-table capacity. 31 is the Metal ceiling; the busiest kernels bind
    ~29 (28 buffers plus the trailing constants), so it is headroom to spare. */
 static constexpr NSUInteger MAX_BUFFER_BINDINGS = 31;
+
+/* The address of a buffer's memory. Reading the property makes ARC
+   autorelease the buffer. On a thread without an autorelease pool, a
+   Python thread for example, it would stay allocated until the thread
+   ends. */
+static void* contents(id<MTLBuffer> buffer)
+{
+	@autoreleasepool {
+		return buffer.contents;
+	}
+}
 
 /* Host wait bound. A faulted or wedged queue never completes, so waits are
    bounded and past the deadline the work is treated as dead. Cold Metal 4
@@ -74,6 +86,14 @@ static EnumeratedDevices& enumerated()
 {
 	static EnumeratedDevices cache = [] {
 		EnumeratedDevices found;
+		if (validating()) {
+			/* Metal reads these variables when the process first uses
+			   it. Invalid accesses read as zero and are otherwise only
+			   reported in the system log. */
+			setenv("MTL_DEBUG_LAYER", "1", 0);
+			setenv("MTL_SHADER_VALIDATION", "1", 0);
+			setenv("MTL_SHADER_VALIDATION_REPORT_TO_STDERR", "1", 0);
+		}
 		@autoreleasepool {
 		NSArray<id<MTLDevice>>* all = MTLCopyAllDevices();
 		for (id<MTLDevice> device in all) {
@@ -91,6 +111,7 @@ static EnumeratedDevices& enumerated()
 			info.can_compile_source = true;
 			info.supports_il = true;  /* metallib via load_program_il */
 			info.unified_memory = device.hasUnifiedMemory;
+			info.share_alignment = info.unified_memory ? (size_t)getpagesize() : 0;
 			info.sparse_chunk_bytes = metal4_available() ? SPARSE_CHUNK_BYTES : 0;
 
 			found.infos.push_back(info);
@@ -163,9 +184,10 @@ struct BufferRecord {
 	size_t size;
 	uint32_t generation;
 	std::unique_ptr<SparseMapping> sparse;  /* null for ordinary buffers */
+	bool shared = false;                    /* memory owned by the caller */
 
 	/* Bytes counted in total_allocated; sparse storage is counted per slab. */
-	size_t held() const { return sparse ? 0 : size; }
+	size_t held() const { return sparse || shared ? 0 : size; }
 };
 
 /* Staged kernel arguments: buffer bindings by index, and by-value bytes
@@ -326,7 +348,6 @@ public:
 
 	std::string m_program_dir;
 	std::unordered_map<std::string, id<MTLLibrary>> m_programs;
-	std::unordered_set<std::string> m_injected_programs;
 	id<MTLBuffer> m_zone_counters = nil;
 
 	std::vector<KernelRecord> m_kernels;                  /* id = index + 1 */
@@ -395,14 +416,21 @@ public:
 			HUSK_ERROR("failed to create zone counter buffer");
 			return false;
 		}
-		memset(m_zone_counters.contents, 0, PROF_ZONE_COUNT * sizeof(unsigned));
+		memset(contents(m_zone_counters), 0, PROF_ZONE_COUNT * sizeof(unsigned));
 		residency_add(m_zone_counters);
 #endif
 		return true;
 	}
 
+	/* Command buffers do not retain their resources, so wait for pending
+	   work before releasing them. If the GPU has hung, leak anything it
+	   may still access. */
 	void cleanup()
 	{
+		if (m_device)
+			finish();
+		if (fault()->raised())
+			abandon_memory();
 		release_extensions();
 		m_pending.clear();
 		m_default_stream = {};
@@ -424,9 +452,45 @@ public:
 		m_kernels.clear();
 		m_kernel_ids.clear();
 		m_programs.clear();
-		m_injected_programs.clear();
 		m_zone_counters = nil;
 		m_device = nil;
+	}
+
+	/* Encoders must be ended before they are released. */
+	void close_unsubmitted(StreamState& s)
+	{
+		if (s.open_ctx < 0)
+			return;
+		if (@available(macOS 26.0, *)) {
+			[s.encoder endEncoding];
+			[m_ctx_pool[s.open_ctx].command_buffer endCommandBuffer];
+		}
+		s.encoder = nil;
+		s.open_ctx = -1;
+	}
+
+	void abandon_memory()
+	{
+		close_unsubmitted(m_default_stream);
+		for (StreamState& s : m_streams)
+			close_unsubmitted(s);
+		for (const BufferRecord& record : m_mems)
+			if (record.buffer)
+				(void)CFBridgingRetain(record.buffer);
+		for (const Retired& retired : m_retired)
+			(void)CFBridgingRetain(retired.allocation);
+		for (const SparseSlab& slab : m_slabs)
+			if (slab.heap)
+				(void)CFBridgingRetain(slab.heap);
+		for (const DispatchContext& ctx : m_ctx_pool)
+			(void)CFBridgingRetain(ctx.allocator);
+		for (const ArgContext& ctx : m_arg_pool) {
+			(void)CFBridgingRetain(ctx.arg_table);
+			(void)CFBridgingRetain(ctx.constants);
+		}
+		if (m_zone_counters)
+			(void)CFBridgingRetain(m_zone_counters);
+		(void)CFBridgingRetain(m_residency);
 	}
 
 	/* ---- Residency ---- */
@@ -468,6 +532,8 @@ public:
 
 	void reclaim_retired()
 	{
+		if (fault()->raised())
+			return;
 		size_t kept = 0;
 		for (Retired& r : m_retired) {
 			if (retired_passed(r)) {
@@ -500,8 +566,9 @@ public:
 
 	/* ---- Program loading ---- */
 
-	id<MTLLibrary> build_source(const std::string& source)
+	id<MTLLibrary> build_source(const std::string& name, const std::string& source)
 	{
+		const CompileTimer timer("program", name);
 		@autoreleasepool {
 		NSError* error = nil;
 		MTLCompileOptions* options = [MTLCompileOptions new];
@@ -546,9 +613,7 @@ public:
 			id<MTLLibrary> library =
 				image.empty() ? nil : build_il(image.data(), image.size());
 			if (library) {
-#ifdef HUSK_PROFILE
-				m_injected_programs.insert(name);
-#endif
+				note_translation(name, read_file_string(stem + ".metal"));
 				m_programs[name] = library;
 				HUSK_INFO("loaded program: %s", name.c_str());
 				return true;
@@ -560,9 +625,9 @@ public:
 			HUSK_ERROR("failed to read program source: %s.metal", stem.c_str());
 			return false;
 		}
-		id<MTLLibrary> library = build_source(source);
+		id<MTLLibrary> library = build_source(name, source);
 		if (!library) return false;
-		note_injected(name, source);
+		note_translation(name, source);
 		m_programs[name] = library;
 		HUSK_INFO("compiled program: %s", name.c_str());
 		return true;
@@ -571,16 +636,6 @@ public:
 	void install_program(const std::string& name, id<MTLLibrary> library)
 	{
 		m_programs[name] = library;
-	}
-
-	void note_injected(const std::string& name, const std::string& source)
-	{
-#ifdef HUSK_PROFILE
-		if (source.find("__husk_prof") != std::string::npos)
-			m_injected_programs.insert(name);
-#else
-		(void)name; (void)source;
-#endif
 	}
 
 	bool ensure_program(const ProgramDesc& desc) override
@@ -599,15 +654,13 @@ public:
 		id<MTLLibrary> library = nil;
 		if (desc.il && desc.il_size) {
 			library = build_il(desc.il, desc.il_size);
-#ifdef HUSK_PROFILE
-			if (library)
-				m_injected_programs.insert(desc.name);
-#endif
+			if (library && desc.msl)
+				note_translation(desc.name, desc.msl);
 		}
 		if (!library && desc.msl) {
-			library = build_source(desc.msl);
+			library = build_source(desc.name, desc.msl);
 			if (library)
-				note_injected(desc.name, desc.msl);
+				note_translation(desc.name, desc.msl);
 		}
 		if (!library) {
 			HUSK_ERROR("ensure_program: no usable representation for '%s'", desc.name);
@@ -635,6 +688,11 @@ public:
 		}
 
 		@autoreleasepool {
+		if (![program_it->second.functionNames containsObject:@(kernel_name.c_str())]) {
+			HUSK_ERROR("kernel '%s' not found in program '%s'",
+				kernel_name.c_str(), program_name.c_str());
+			return {};
+		}
 		id<MTLComputePipelineState> pipeline = nil;
 		if (@available(macOS 26.0, *)) {
 			MTL4LibraryFunctionDescriptor* fn = [MTL4LibraryFunctionDescriptor new];
@@ -643,6 +701,7 @@ public:
 			MTL4ComputePipelineDescriptor* desc = [MTL4ComputePipelineDescriptor new];
 			desc.computeFunctionDescriptor = fn;
 			NSError* error = nil;
+			const CompileTimer timer("kernel", full_name);
 			pipeline = [m_compiler newComputePipelineStateWithDescriptor:desc
 			                                         compilerTaskOptions:nil
 			                                                       error:&error];
@@ -659,9 +718,8 @@ public:
 				(unsigned long)pipeline.maxTotalThreadsPerThreadgroup,
 				(unsigned long)pipeline.threadExecutionWidth);
 
-		const bool zone_counters =
-			m_injected_programs.find(program_name) != m_injected_programs.end();
-		m_kernels.push_back(KernelRecord{ pipeline, {}, full_name, zone_counters });
+		m_kernels.push_back(KernelRecord{ pipeline, {}, full_name,
+			takes_zone_counters(program_name) });
 		m_kernel_names.push_back(full_name);
 		const uint64_t id = (uint64_t)m_kernels.size();
 		m_kernel_ids[full_name] = id;
@@ -789,11 +847,14 @@ public:
 				timing = std::make_shared<CommitTiming>();
 				m_last_timing = timing;
 			}
+			const std::shared_ptr<Fault> fault = this->fault();
 			[options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
 				if (timing) {
 					timing->start.store(feedback.GPUStartTime);
 					timing->end.store(feedback.GPUEndTime);
 				}
+				if (feedback.error)
+					fault->raise(label + ": " + queue_error_name(feedback.error.code));
 				if (feedback.error)
 					HUSK_ERROR("%s: command buffer failed: %s (%s code %ld, %.1f ms gpu)",
 						label.c_str(), queue_error_name(feedback.error.code),
@@ -827,7 +888,7 @@ public:
 	/* m_mutex held. Close and commit the stream's open buffer. */
 	void submit_stream(StreamState& s, const char* label)
 	{
-		if (s.open_ctx < 0)
+		if (s.open_ctx < 0 || fault()->raised())
 			return;
 		DispatchContext* ctx = &m_ctx_pool[s.open_ctx];
 		if (@available(macOS 26.0, *)) {
@@ -889,15 +950,15 @@ public:
 	{
 		std::string dir = path ? path : "";
 		if (!dir.empty() && std::filesystem::path(dir).is_relative())
-			dir = module_directory() + "/" + dir;
+			dir = platform::module_directory() + "/" + dir;
 		m_program_dir = dir;
 	}
 
 	bool compile_program(const char* name, const char* source) override
 	{
-		id<MTLLibrary> library = build_source(source);
+		id<MTLLibrary> library = build_source(name, source);
 		if (!library) return false;
-		note_injected(name, source);
+		note_translation(name, source);
 		install_program(name, library);
 		return true;
 	}
@@ -1036,7 +1097,7 @@ public:
 				record->name.c_str(), value_args.size());
 			return false;
 		}
-		memcpy(ctx->constants.contents, value_args.data(), value_args.size());
+		memcpy(contents(ctx->constants), value_args.data(), value_args.size());
 		if (@available(macOS 26.0, *))
 			[ctx->arg_table setAddress:ctx->constants.gpuAddress atIndex:slot];
 
@@ -1051,11 +1112,15 @@ public:
 				local_work_size[0],
 				work_dim > 1 ? local_work_size[1] : 1,
 				work_dim > 2 ? local_work_size[2] : 1);
-		} else if (work_dim == 1) {
-			const NSUInteger max_threads = record->pipeline.maxTotalThreadsPerThreadgroup;
-			threadgroup = MTLSizeMake(max_threads < 256 ? max_threads : 256, 1, 1);
 		} else {
-			threadgroup = MTLSizeMake(16, 16, 1);
+			const NSUInteger max_threads = record->pipeline.maxTotalThreadsPerThreadgroup;
+			threadgroup = work_dim == 1 ? MTLSizeMake(256, 1, 1) : MTLSizeMake(16, 16, 1);
+			while (threadgroup.width * threadgroup.height > max_threads) {
+				if (threadgroup.height > threadgroup.width / 2)
+					threadgroup.height = threadgroup.height > 1 ? threadgroup.height / 2 : 1;
+				else
+					threadgroup.width /= 2;
+			}
 		}
 
 		if (@available(macOS 26.0, *)) {
@@ -1108,14 +1173,16 @@ public:
 
 	void retire(Stream stream, id<MTLAllocation> allocation) override
 	{
-		StreamState* s = resolve_stream(stream, "retire");
+		StreamState* s = stream ? resolve_stream(stream, "retire") : nullptr;
 		std::lock_guard<std::mutex> lock(m_mutex);
-		if (s && s->open_ctx >= 0)
+		if (!s) {
+			submit_all_streams();
+			retire_everywhere(allocation);
+		} else if (s->open_ctx >= 0) {
 			s->open_retired.push_back(allocation);
-		else if (s)
+		} else {
 			m_retired.push_back(Retired{ allocation, { Fence{ s->event, s->counter } } });
-		else
-			retire_on_timeline(allocation);
+		}
 	}
 
 	/* Submit the stream's open work, then block until it completes. */
@@ -1161,8 +1228,8 @@ public:
 	{
 		if (!m_zone_counters || count <= 0) return false;
 		const int n = count < PROF_ZONE_COUNT ? count : PROF_ZONE_COUNT;
-		memcpy(out, m_zone_counters.contents, (size_t)n * sizeof(unsigned));
-		memset(m_zone_counters.contents, 0, PROF_ZONE_COUNT * sizeof(unsigned));
+		memcpy(out, contents(m_zone_counters), (size_t)n * sizeof(unsigned));
+		memset(contents(m_zone_counters), 0, PROF_ZONE_COUNT * sizeof(unsigned));
 		return true;
 	}
 
@@ -1227,15 +1294,17 @@ public:
 
 	void wait_shared_event(id<MTLSharedEvent> event, uint64_t value)
 	{
-		if (!event || event.signaledValue >= value)
+		/* poll, so that a fault reported during the wait ends it */
+		static constexpr int STEP_MS = 100;
+		if (!event)
 			return;
-		bool signalled = false;
-		if (@available(macOS 12.0, *))
-			signalled = [event waitUntilSignaledValue:value timeoutMS:wait_ms()];
-		if (!signalled) {
-			HUSK_ERROR("device work did not complete within %d ms "
-				"(faulted or wedged queue) — forcing the event", wait_ms());
-			event.signaledValue = value;
+		for (int waited = 0; !fault()->raised(); waited += STEP_MS) {
+			if ([event waitUntilSignaledValue:value timeoutMS:STEP_MS])
+				return;
+			if (waited < wait_ms())
+				continue;
+			HUSK_ERROR("device work did not complete within %d ms", wait_ms());
+			fault()->raise("work did not complete");
 		}
 	}
 
@@ -1331,7 +1400,8 @@ public:
 
 	/* ---- Buffers ---- */
 
-	Buffer store_mem(id<MTLBuffer> buffer, size_t size, SparseMapping* sparse = nullptr)
+	Buffer store_mem(id<MTLBuffer> buffer, size_t size, SparseMapping* sparse = nullptr,
+	                 bool shared = false)
 	{
 		uint32_t slot;
 		if (!m_free_mem_slots.empty()) {
@@ -1340,26 +1410,35 @@ public:
 			m_mems[slot].buffer = buffer;
 			m_mems[slot].size = size;
 		} else {
-			m_mems.push_back(BufferRecord{ buffer, size, 0, nullptr });
+			m_mems.push_back(BufferRecord{ buffer, size, 0, nullptr, false });
 			slot = (uint32_t)m_mems.size() - 1;
 		}
 		m_mems[slot].sparse.reset(sparse);
+		m_mems[slot].shared = shared;
 		m_total_allocated += m_mems[slot].held();
 		residency_add(buffer);
 		return { ((uint64_t)m_mems[slot].generation << 32) | (uint64_t)(slot + 1) };
 	}
 
-	BufferRecord* resolve_mem_record(Buffer handle, const char* operation)
+	/* Returns null for an invalid handle. */
+	BufferRecord* find_mem_record(Buffer handle)
 	{
 		const uint32_t slot = (uint32_t)(handle.id & 0xffffffffu);
 		const uint32_t generation = (uint32_t)(handle.id >> 32);
 		if (slot == 0 || slot > m_mems.size() ||
-		    !m_mems[slot - 1].buffer || m_mems[slot - 1].generation != generation) {
+		    !m_mems[slot - 1].buffer || m_mems[slot - 1].generation != generation)
+			return nullptr;
+		return &m_mems[slot - 1];
+	}
+
+	/* Like the above, but logs an error. */
+	BufferRecord* resolve_mem_record(Buffer handle, const char* operation)
+	{
+		BufferRecord* record = find_mem_record(handle);
+		if (!record)
 			HUSK_ERROR("%s: invalid buffer handle %llu",
 				operation, (unsigned long long)handle.id);
-			return nullptr;
-		}
-		return &m_mems[slot - 1];
+		return record;
 	}
 
 	Buffer create_buffer(size_t size, MemFlag flags) override
@@ -1375,7 +1454,7 @@ public:
 		/* Shared buffers page in lazily; taking those faults on the GPU
 		   stalls the queue, so touch the pages from the CPU up front —
 		   before publishing the handle, so no lock is held over the memset. */
-		memset(buffer.contents, 0, size);
+		memset(contents(buffer), 0, size);
 		std::lock_guard<std::mutex> lock(m_mutex);
 		return store_mem(buffer, size);
 	}
@@ -1385,8 +1464,28 @@ public:
 		const Buffer handle = create_buffer(size, flags);
 		if (!handle) return {};
 		std::lock_guard<std::mutex> lock(m_mutex);
-		memcpy(resolve_mem_record(handle, "write_buffer")->buffer.contents, data, size);
+		memcpy(contents(resolve_mem_record(handle, "write_buffer")->buffer), data, size);
 		return handle;
+	}
+
+	Buffer share_buffer(void* data, size_t size, MemFlag flags) override
+	{
+		(void)flags;
+		id<MTLBuffer> buffer = [m_device newBufferWithBytesNoCopy:data length:size
+			options:MTLResourceStorageModeShared deallocator:nil];
+		if (!buffer) {
+			HUSK_ERROR("share_buffer: Metal refused %zu bytes at %p", size, data);
+			return {};
+		}
+		std::lock_guard<std::mutex> lock(m_mutex);
+		return store_mem(buffer, size, nullptr, true);
+	}
+
+	void* host_pointer(Buffer mem) override
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		BufferRecord* record = resolve_mem_record(mem, "host_pointer");
+		return record && !record->sparse ? contents(record->buffer) : nullptr;
 	}
 
 	void read_buffer(Buffer mem, void* data, size_t size) override
@@ -1407,7 +1506,7 @@ public:
 			read_sparse(buffer, data, size);
 			return;
 		}
-		memcpy(data, buffer.contents, size);
+		memcpy(data, contents(buffer), size);
 	}
 
 	/* Encode a copy or fill on its own command buffer on the device
@@ -1445,9 +1544,9 @@ public:
 			});
 		}
 		wait_shared_event(m_timeline, fence);
-		memcpy(data, staging.contents, size);
+		memcpy(data, contents(staging), size);
 		std::lock_guard<std::mutex> lock(m_mutex);
-		residency_remove(staging);
+		retire_on_timeline(staging);
 		}
 	}
 
@@ -1474,7 +1573,7 @@ public:
 			/* Shared storage: order behind prior work, then write on the
 			   host with no lock held. */
 			finish_transfers();
-			memcpy((unsigned char*)dst.contents + offset, data, size);
+			memcpy((unsigned char*)contents(dst) + offset, data, size);
 			return true;
 		}
 		@autoreleasepool {
@@ -1520,17 +1619,32 @@ public:
 		return true;
 	}
 
+	bool is_shared(Buffer mem)
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		const BufferRecord* record = find_mem_record(mem);
+		return record && record->shared;
+	}
+
 	void release_buffer(Buffer mem) override
 	{
 		if (!mem) return;
+		if (is_shared(mem)) {
+			finish();   /* the caller may reuse the memory after this returns */
+			if (fault()->raised())
+				HUSK_ERROR("release_buffer: the device failed and may still use the shared "
+					"memory; do not free it");
+		}
 		std::lock_guard<std::mutex> lock(m_mutex);
 		submit_all_streams();
 		BufferRecord* record = resolve_mem_record(mem, "release_buffer");
 		if (!record) return;
 		if (record->sparse) {
+			device_queue_wait_streams();
 			for (size_t i = 0; i < record->sparse->committed.size(); ++i)
 				if (record->sparse->committed[i])
 					unmap_chunk(*record, i);
+			mappings_done();
 			release_empty_slabs();
 		}
 		retire_everywhere(record->buffer);
@@ -1543,6 +1657,13 @@ public:
 	}
 
 	size_t total_allocated() const override { return m_total_allocated; }
+
+	size_t buffer_size(Buffer mem) override
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		const BufferRecord* record = find_mem_record(mem);
+		return record ? record->size : 0;
+	}
 
 	/* ---- Sparse buffers ---- */
 
@@ -1675,7 +1796,7 @@ public:
 		for (SparseSlab& slab : m_slabs) {
 			if (!slab.heap || slab.used_count > 0)
 				continue;
-			residency_remove(slab.heap);
+			retire_everywhere(slab.heap);
 			slab.heap = nil;
 			m_total_allocated -= SPARSE_SLAB_BYTES;
 		}

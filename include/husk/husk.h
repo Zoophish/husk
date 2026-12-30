@@ -52,7 +52,9 @@ typedef enum {
 typedef enum {
 	HUSK_API_OPENCL,
 	HUSK_API_METAL,
-	HUSK_API_CUDA
+	HUSK_API_CUDA,
+	HUSK_API_NATIVE,
+	HUSK_API_ISPC
 } husk_api;
 
 typedef struct husk_device_info {
@@ -69,6 +71,7 @@ typedef struct husk_device_info {
 	bool supports_il;           /* accepts a binary via husk_load_program_il */
 	bool unified_memory;
 	size_t sparse_chunk_bytes;  /* commit granularity of husk_reserve_buffer; 0 = unavailable. */
+	size_t share_alignment;     /* required by husk_share_buffer; 0 if unavailable */
 	int enum_index;             /* backend identity: index into the owning runtime's enumeration. */
 } husk_device_info;
 
@@ -93,6 +96,10 @@ void husk_destroy_device(husk_device* device);
 
 husk_device_info husk_device_info_of(const husk_device* device);
 
+/* Returns true if a submission has failed or timed out. The device then
+   rejects all further calls. Create a new device to continue. */
+bool husk_device_failed(const husk_device* device);
+
 /* ---- Programs ---- */
 
 /* Directory searched for <program>.cl sources and cached binaries;
@@ -112,7 +119,12 @@ bool husk_load_program_il(husk_device* device, const char* name,
    kernels live for the device's lifetime. */
 husk_kernel husk_get_kernel(husk_device* device, const char* program, const char* kernel);
 
-/* ---- Kernel arguments ---- */
+/* ---- Kernel arguments ----
+
+   husk checks the type and size of each argument when you set it, and
+   checks for missing arguments and released buffers at dispatch.
+   Programs loaded from source strings or binaries have no type
+   information, so husk only checks them for released buffers. */
 
 /* By-value arg. */
 bool husk_set_arg(husk_device* device, husk_kernel kernel,
@@ -213,6 +225,17 @@ husk_buffer husk_create_buffer(husk_device* device, size_t size, husk_mem_flag f
 husk_buffer husk_write_buffer(husk_device* device, const void* data,
                               size_t size, husk_mem_flag flags);
 
+/* Creates a buffer from memory owned by the caller, without a copy.
+   Requires a non-zero husk_device_info.share_alignment. The memory must
+   outlive the buffer; husk_release_buffer waits for all work that uses
+   it. */
+husk_buffer husk_share_buffer(husk_device* device, void* data, size_t size, husk_mem_flag flags);
+
+/* Returns a pointer to the contents of a buffer, or null if the host
+   cannot access it. The caller must wait for work that uses the buffer
+   before accessing the memory. */
+void* husk_host_pointer(husk_device* device, husk_buffer mem);
+
 /* Blocking read. */
 void husk_read_buffer(husk_device* device, husk_buffer mem, void* data, size_t size);
 
@@ -234,8 +257,8 @@ bool husk_copy_buffer(husk_device* device, husk_buffer src, husk_buffer dst,
 /* Asynchronous device-side zero fill, ordered like a copy. */
 bool husk_zero_buffer(husk_device* device, husk_buffer mem, size_t size, size_t offset);
 
-/* Releasing invalidates the handle: later use fails with an error
-   rather than reaching whatever reused the memory. */
+/* Releases a buffer. The handle becomes invalid immediately. husk frees
+   the memory after all submitted work has completed. */
 void husk_release_buffer(husk_device* device, husk_buffer mem);
 
 /* Total device memory held through this device, in bytes. */

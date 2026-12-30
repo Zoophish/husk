@@ -1,0 +1,13 @@
+#include "vec_ops_common.h"
+
+__kernel void vec_scale_add(
+	__global const float* a,
+	__global const float* b,
+	__global float* out,
+	const float scale,
+	const uint n)
+{
+	const uint i = get_global_id(0);
+	if (i < n)
+		out[i] = madd(a[i], b[i], scale);
+}

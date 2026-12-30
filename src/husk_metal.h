@@ -21,10 +21,14 @@ public:
 	/* Encode on the stream, in order with its dispatches. */
 	virtual bool encode(Stream stream, void (^body)(id<MTL4ComputeCommandEncoder>)) = 0;
 
+	/* Submit the stream's work and wait until it completes. */
+	virtual void finish_stream(Stream stream) = 0;
+
 	virtual void residency_add(id<MTLAllocation> allocation) = 0;
 	virtual void residency_remove(id<MTLAllocation> allocation) = 0;
 
-	/* Release the allocation once the stream's submitted work completes. */
+	/* Release the allocation once the stream's submitted work completes;
+	   the null stream waits for every stream. */
 	virtual void retire(Stream stream, id<MTLAllocation> allocation) = 0;
 };
 

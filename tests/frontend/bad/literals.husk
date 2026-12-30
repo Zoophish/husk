@@ -1,0 +1,8 @@
+/* C-style vector literals and undeclared names. */
+
+__kernel void literals(__global float* out, const uint n)
+{
+	const float2 a = (float2)(1.0f, 2.0f);          // error: write float2(...)
+	const float2 b = float2(1.0f, 2.0f);
+	out[n] = a.x + b.y + missing;                   // error: use of undeclared identifier 'missing'
+}

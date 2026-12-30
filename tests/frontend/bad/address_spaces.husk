@@ -1,0 +1,45 @@
+/* Pointers and references must state their address space, and cannot
+   convert to another. Only struct copies cross address spaces. */
+
+struct Item {
+	float weight;
+	float twice() const { return 2.0f * weight; }
+	float shared() const __global { return weight; }
+	__private Item& operator+=(__private const Item& other)
+	{
+		weight += other.weight;
+		return *this;
+	}
+};
+
+struct Bad {
+	float* data;                                    // error: 'data' is a pointer or reference without an address space
+};
+
+float read(__private const Item& item) { return item.weight; }
+float* pass(__global float* p) { return 0; }        // error: the result of 'pass' is a pointer or reference without
+template<typename T> float apply(__private const T& item) { return item.twice(); }
+template<typename T> T load(const T& item) { return item; }   // error: 'item' is a pointer or reference without
+
+void same(__global float* p) {}
+void same(__private float* p) {}                    // error: overloads of 'same' differ only in address space
+
+__kernel void spaces(__global Item* items, __global float* out)
+{
+	/* structs can be copied in either direction; temporaries are private */
+	Item item = items[0];
+	items[1] = item;
+	items[2] = items[3];
+	item += Item{ 1.0f };
+	out[0] = read(item) + apply(item) + item.twice() + items[0].shared();
+
+	out[1] = read(items[0]);                        // error: parameter 'item' is __private
+	out[2] = apply(items[0]);                       // error: parameter 'item' is __private
+	out[3] = items[0].twice();                      // error: the object of a member function is __private
+	items[4] += item;                               // error: the object of a member function is __private
+	__private float* p = out;                       // error: the pointer or reference this converts to is __private
+	__private const Item& alias = items[0];         // error: the pointer or reference this converts to is __private
+	float* q = 0;                                   // error: 'q' is a pointer or reference without an address space
+	global float* g = out;                          // error: 'global' is not supported; write __global
+	__constant float* c = out;                      // error: cannot initialize a variable of type
+}

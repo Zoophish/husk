@@ -1,11 +1,35 @@
 # The ray tracing extension (HUSK_EXT_RT); included after the backends.
 
-target_sources(husk PRIVATE src/ext/rt.cpp src/ext/rt_c.cpp)
+target_sources(husk PRIVATE src/ext/rt/rt.cpp src/ext/rt/rt_c.cpp)
 target_compile_definitions(husk PUBLIC HUSK_EXT_RT)
 
 if(HUSK_BACKEND_METAL)
-	target_sources(husk PRIVATE src/ext/rt_metal.mm)
-	set_source_files_properties(src/ext/rt_metal.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+	target_sources(husk PRIVATE src/ext/rt/rt_metal.mm)
+	set_source_files_properties(src/ext/rt/rt_metal.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+endif()
+
+# Metal and CUDA provide ray tracing themselves. The CPU backends need
+# Embree, a separate library that applications have to ship.
+option(HUSK_RT_EMBREE "Ray tracing for the native and ISPC backends, using Embree 4 (found with embree_DIR)" OFF)
+if(HUSK_RT_EMBREE)
+	if(NOT HUSK_BACKEND_NATIVE AND NOT HUSK_BACKEND_ISPC)
+		message(FATAL_ERROR "husk: HUSK_RT_EMBREE requires HUSK_BACKEND_NATIVE or HUSK_BACKEND_ISPC")
+	endif()
+	if(NOT TARGET embree)
+		find_package(embree 4 CONFIG REQUIRED)
+		set_target_properties(embree PROPERTIES IMPORTED_GLOBAL TRUE)
+	endif()
+	target_sources(husk PRIVATE src/ext/rt/rt_embree.cpp)
+	target_compile_definitions(husk PRIVATE HUSK_HAVE_EMBREE)
+	target_link_libraries(husk PUBLIC embree)  # native kernels call Embree
+	if(HUSK_BACKEND_NATIVE)
+		husk_language_compat(native src/ext/rt/rt_native_compat.h)
+		husk_language_libraries(native embree)
+	endif()
+	if(HUSK_BACKEND_ISPC)
+		husk_language_compat(ispc src/ext/rt/rt_ispc_compat.h)
+		husk_language_libraries(ispc embree)
+	endif()
 endif()
 
 # OptiX 9.1 needs an R570 or newer driver.
@@ -71,16 +95,16 @@ function(_husk_optix_embed target)
 	configure_file("${gen}.in" "${gen}" COPYONLY)
 	target_sources(${target} PRIVATE "${gen}")
 	set_source_files_properties("${gen}" PROPERTIES
-		INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/ext")
+		INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/ext/rt")
 endfunction()
 
 if(HUSK_BACKEND_CUDA)
 	_husk_optix_headers()
-	target_sources(husk PRIVATE src/ext/rt_optix.cpp)
-	set_source_files_properties(src/ext/rt_optix.cpp PROPERTIES INCLUDE_DIRECTORIES
-		"${HUSK_OPTIX_INCLUDE_DIR};${CMAKE_CURRENT_SOURCE_DIR}/src/ext/cuda_shim")
+	target_sources(husk PRIVATE src/ext/rt/rt_optix.cpp)
+	set_source_files_properties(src/ext/rt/rt_optix.cpp PROPERTIES INCLUDE_DIRECTORIES
+		"${HUSK_OPTIX_INCLUDE_DIR};${CMAKE_CURRENT_SOURCE_DIR}/src/ext/rt/cuda_shim")
 	_husk_optix_embed(husk)
-	husk_language_compat(cuda src/ext/rt_cuda_compat.h)
+	husk_language_compat(cuda src/ext/rt/rt_cuda_compat.h)
 	if(WIN32)
 		target_link_libraries(husk PRIVATE cfgmgr32)  # optix_stubs.h locates the driver
 	endif()

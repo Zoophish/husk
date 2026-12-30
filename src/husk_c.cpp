@@ -37,7 +37,9 @@ static husk_device_info to_c(const husk::DeviceInfo& in)
 	memcpy(out.vendor, in.vendor, sizeof(out.vendor));
 	memcpy(out.version, in.version, sizeof(out.version));
 	out.api = in.api == husk::Api::METAL ? HUSK_API_METAL :
-	          in.api == husk::Api::CUDA ? HUSK_API_CUDA : HUSK_API_OPENCL;
+	          in.api == husk::Api::CUDA ? HUSK_API_CUDA :
+	          in.api == husk::Api::NATIVE ? HUSK_API_NATIVE :
+	          in.api == husk::Api::ISPC ? HUSK_API_ISPC : HUSK_API_OPENCL;
 	out.type = in.type == husk::DeviceType::GPU ? HUSK_DEVICE_GPU :
 	           in.type == husk::DeviceType::CPU ? HUSK_DEVICE_CPU : HUSK_DEVICE_OTHER;
 	out.global_mem_bytes = in.global_mem_bytes;
@@ -48,6 +50,7 @@ static husk_device_info to_c(const husk::DeviceInfo& in)
 	out.supports_il = in.supports_il;
 	out.unified_memory = in.unified_memory;
 	out.sparse_chunk_bytes = in.sparse_chunk_bytes;
+	out.share_alignment = in.share_alignment;
 	out.enum_index = in.enum_index;
 	return out;
 }
@@ -96,6 +99,11 @@ void husk_destroy_device(husk_device* device)
 husk_device_info husk_device_info_of(const husk_device* device)
 {
 	return to_c(cpp(device)->info());
+}
+
+bool husk_device_failed(const husk_device* device)
+{
+	return cpp(device)->failed();
 }
 
 /* ---- Programs ---- */
@@ -237,6 +245,16 @@ husk_buffer husk_write_buffer(husk_device* device, const void* data,
                               size_t size, husk_mem_flag flags)
 {
 	return { cpp(device)->write_buffer(data, size, to_cpp(flags)).id };
+}
+
+husk_buffer husk_share_buffer(husk_device* device, void* data, size_t size, husk_mem_flag flags)
+{
+	return { cpp(device)->share_buffer(data, size, to_cpp(flags)).id };
+}
+
+void* husk_host_pointer(husk_device* device, husk_buffer mem)
+{
+	return cpp(device)->host_pointer(cpp(mem));
 }
 
 void husk_read_buffer(husk_device* device, husk_buffer mem, void* data, size_t size)

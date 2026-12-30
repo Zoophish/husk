@@ -1,6 +1,9 @@
 #include "rt_backend.h"
-#include "../husk_metal.h"
+#include "../../husk_metal.h"
 
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <vector>
 
 namespace husk { namespace rt {
@@ -27,6 +30,13 @@ instance_descriptor(const Instance& inst, id<MTLAccelerationStructure> blas)
 	d.userID = inst.user_id;
 	d.accelerationStructureID = blas.gpuResourceID;
 	return d;
+}
+
+static MTLAccelerationStructureUsage usage(unsigned flags)
+{
+	return (flags & BUILD_FAST_TRACE ? MTLAccelerationStructureUsagePreferFastIntersection : 0)
+	     | (flags & BUILD_FAST_BUILD ? MTLAccelerationStructureUsagePreferFastBuild : 0)
+	     | (flags & BUILD_LOW_MEMORY ? MTLAccelerationStructureUsageMinimizeMemory : 0);
 }
 
 class MetalRt final : public Backend {
@@ -110,7 +120,7 @@ public:
 		return store(accel);
 	}
 
-	Accel build_blas(const Geometry* geometry, int count, Stream stream) override
+	Accel build_blas(const Geometry* geometry, int count, Stream stream, unsigned flags) override
 	{
 		@autoreleasepool {
 		NSMutableArray<MTL4AccelerationStructureGeometryDescriptor*>* geometries =
@@ -154,12 +164,13 @@ public:
 		MTL4PrimitiveAccelerationStructureDescriptor* desc =
 			[MTL4PrimitiveAccelerationStructureDescriptor new];
 		desc.geometryDescriptors = geometries;
+		desc.usage = usage(flags);
 		return build(desc, stream, "rt::build_blas");
 		}
 	}
 
 	Accel build_tlas(const Instance* instances, int count,
-	                 const Accel* blas, int blas_count, Stream stream) override
+	                 const Accel* blas, int blas_count, Stream stream, unsigned flags) override
 	{
 		@autoreleasepool {
 		std::vector<id<MTLAccelerationStructure>> structures((size_t)blas_count);
@@ -192,9 +203,60 @@ public:
 		desc.instanceDescriptorStride = sizeof(records[0]);
 		desc.instanceCount = (NSUInteger)count;
 		desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
+		desc.usage = usage(flags);
 		const Accel result = build(desc, stream, "rt::build_tlas");
 		ctx->retire(stream, instance_buffer);
 		return result;
+		}
+	}
+
+	bool compact(Accel* accels, int count, Stream stream) override
+	{
+		@autoreleasepool {
+		id<MTLBuffer> sizes = [ctx->device() newBufferWithLength:(NSUInteger)count * 8
+			options:MTLResourceStorageModeShared];
+		std::vector<id<MTLAccelerationStructure>> structures((size_t)count);
+		for (int i = 0; i < count; ++i) {
+			AccelRecord* record = resolve(accels[i], "rt::compact");
+			if (!record) return false;
+			structures[(size_t)i] = record->accel;
+		}
+		if (!sizes) {
+			log_error("rt::compact: buffer allocation failed");
+			return false;
+		}
+		ctx->residency_add(sizes);
+		bool ok = ctx->encode(stream, ^(id<MTL4ComputeCommandEncoder> encoder) {
+			for (size_t i = 0; i < structures.size(); ++i)
+				[encoder writeCompactedAccelerationStructureSize:structures[i]
+					toBuffer:MTL4BufferRange(sizes.gpuAddress + i * 8, 8)];
+		});
+		if (ok)
+			ctx->finish_stream(stream);
+		const uint64_t* bytes = (const uint64_t*)sizes.contents;
+		for (int i = 0; ok && i < count; ++i) {
+			id<MTLAccelerationStructure> from = structures[(size_t)i];
+			id<MTLAccelerationStructure> to =
+				[ctx->device() newAccelerationStructureWithSize:bytes[i]];
+			if (!to) {
+				log_error("rt::compact: allocation of %llu bytes failed", (unsigned long long)bytes[i]);
+				ok = false;
+				break;
+			}
+			ctx->residency_add(to);
+			ok = ctx->encode(stream, ^(id<MTL4ComputeCommandEncoder> encoder) {
+				[encoder copyAndCompactAccelerationStructure:from toAccelerationStructure:to];
+			});
+			if (!ok) {
+				ctx->residency_remove(to);
+				break;
+			}
+			forget(accels[i]);
+			ctx->retire(stream, from);
+			accels[i] = store(to);
+		}
+		ctx->retire(stream, sizes);
+		return ok;
 		}
 	}
 
@@ -211,18 +273,42 @@ public:
 		AccelRecord* record = resolve(accel, "rt::release");
 		if (!record) return;
 		ctx->retire({}, record->accel);
-		record->accel = nil;
-		record->generation++;
+		forget(accel);
+	}
+
+	/* Invalidates a handle that resolves. */
+	void forget(Accel accel)
+	{
+		AccelRecord& record = m_records[(size_t)(accel.id & 0xffffffffu) - 1];
+		record.accel = nil;
+		record.generation++;
 		m_free_slots.push_back((uint32_t)(accel.id & 0xffffffffu) - 1);
 	}
 };
 
 } /* anonymous namespace */
 
+/* Shader validation breaks top-level builds on Metal 4 queues (macOS
+   26.2). It copies the instance descriptors to buffers that are not
+   resident, so the build reads zeros and every ray misses. */
+static bool shader_validation_on()
+{
+	const char* value = getenv("MTL_SHADER_VALIDATION");
+	return value && value[0] && strcmp(value, "0") != 0;
+}
+
 Backend* metal_rt_backend(void* native)
 {
 	if (!native)
 		return nullptr;
+	if (shader_validation_on()) {
+		static std::once_flag once;
+		std::call_once(once, [] {
+			log_error("rt: Metal's shader validation breaks acceleration structures, so ray "
+				"tracing is disabled; set MTL_SHADER_VALIDATION=0 to use the rest of HUSK_VALIDATE");
+		});
+		return nullptr;
+	}
 	return new MetalRt((metal::Context*)native);
 }
 

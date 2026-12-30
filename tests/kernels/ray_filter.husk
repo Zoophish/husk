@@ -1,0 +1,54 @@
+/* Ray queries with a filter. */
+#include "rays.h"
+
+/* Rejects odd triangles and intersects a ball in each box. */
+struct Shapes {
+	uint asked;
+
+	bool accept(__private rt_candidate& c)
+	{
+		asked++;
+		if (!c.is_box)
+			return c.hit.primitive % 2u == 0u;
+		/* a ball of radius 1 at the origin of the instance */
+		const float a = dot(c.direction, c.direction);
+		const float b = dot(c.origin, c.direction);
+		const float d = b * b - a * (dot(c.origin, c.origin) - 1.0f);
+		if (d < 0.0f)
+			return false;
+		c.hit.t = (-b - sqrt(d)) / a;
+		c.hit.barycentrics = float2(0.25f, 0.75f);
+		return true;
+	}
+};
+
+/* Queries inside templates, member functions and function objects. */
+template<typename Filter> struct Tracer {
+	Filter filter;
+	bool blocked(__global const rt_accel* scene, rt_ray ray, uint mask)
+	{ return rt_any(scene, ray, mask, filter); }
+};
+template<typename Filter> bool is_blocked(__global const rt_accel* scene, rt_ray ray, uint mask)
+{
+	Tracer<Filter> tracer;
+	return tracer.blocked(scene, ray, mask);
+}
+
+/* A second filter type. */
+struct Nothing {
+	bool accept(__private rt_candidate& c) { return false; }
+};
+
+__kernel_rt void trace_filtered(__global const rt_accel* scene, __global const Ray* rays,
+                                __global Result* results, const uint mask, const float tmax)
+{
+	const uint i = get_global_id(0);
+	const rt_ray ray = { rays[i].origin, 0.0f, rays[i].direction, tmax };
+	Shapes shapes = { 0 };
+	rt_hit hit = { 0.0f, float2(0.0f), 0u, 0u, 0u };
+	uint found;
+	found = rt_nearest(scene, ray, mask, hit, shapes) ? 1u : 0u;
+	found |= rt_any(scene, ray, mask, shapes) ? 2u : 0u;
+	found |= is_blocked<Nothing>(scene, ray, mask) ? 4u : 0u;
+	store(&results[i], hit, found, shapes.asked > 0u ? 1u : 0u);
+}

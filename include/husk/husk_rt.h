@@ -47,17 +47,38 @@ typedef struct husk_rt_instance {
 	husk_rt_opacity opacity;
 } husk_rt_instance;
 
+/* Preferences for a build, combined with |. A backend ignores the ones
+   it has no equivalent for. */
+enum {
+	HUSK_RT_BUILD_DEFAULT          = 0,
+	HUSK_RT_BUILD_FAST_TRACE       = 1 << 0,
+	HUSK_RT_BUILD_FAST_BUILD       = 1 << 1,
+	HUSK_RT_BUILD_LOW_MEMORY       = 1 << 2,
+	HUSK_RT_BUILD_ALLOW_COMPACTION = 1 << 3   /* required by husk_rt_compact */
+};
+
 bool husk_rt_available(husk_device* device);
 
 /* Builds queue on the stream like dispatches. */
 husk_rt_accel husk_rt_build_blas(husk_device* device, const husk_rt_geometry* geometry,
-                              int count, husk_stream stream);
+                              int count, husk_stream stream, unsigned flags);
 husk_rt_accel husk_rt_build_tlas(husk_device* device, const husk_rt_instance* instances,
                               int count, const husk_rt_accel* blas, int blas_count,
-                              husk_stream stream);
+                              husk_stream stream, unsigned flags);
+
+/* Moves structures built with HUSK_RT_BUILD_ALLOW_COMPACTION into
+   allocations of the smallest possible size, and replaces the handles
+   in accels. Compact bottom-level structures before a top-level
+   structure uses them. Waits once for the stream, so pass many
+   structures per call. Returns false if any structure could not be
+   compacted; its handle then remains valid. */
+bool husk_rt_compact(husk_device* device, husk_rt_accel* accels, int count, husk_stream stream);
 
 uint64_t husk_rt_handle(husk_device* device, husk_rt_accel accel);
 
+/* Releases an acceleration structure. husk frees the memory after all
+   submitted work, and all top-level structures that reference it, have
+   completed. */
 void husk_rt_release(husk_device* device, husk_rt_accel accel);
 
 #ifdef __cplusplus

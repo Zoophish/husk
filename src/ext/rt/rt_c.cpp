@@ -43,17 +43,17 @@ bool husk_rt_available(husk_device* device)
 }
 
 husk_rt_accel husk_rt_build_blas(husk_device* device, const husk_rt_geometry* geometry,
-                              int count, husk_stream stream)
+                              int count, husk_stream stream, unsigned flags)
 {
 	std::vector<husk::rt::Geometry> geometries((size_t)count);
 	for (int i = 0; i < count; ++i)
 		geometries[(size_t)i] = to_cpp(geometry[i]);
-	return { husk::rt::build_blas(*cpp(device), geometries.data(), count, cpp(stream)).id };
+	return { husk::rt::build_blas(*cpp(device), geometries.data(), count, cpp(stream), flags).id };
 }
 
 husk_rt_accel husk_rt_build_tlas(husk_device* device, const husk_rt_instance* instances,
                               int count, const husk_rt_accel* blas, int blas_count,
-                              husk_stream stream)
+                              husk_stream stream, unsigned flags)
 {
 	std::vector<husk::rt::Instance> inst((size_t)count);
 	for (int i = 0; i < count; ++i)
@@ -62,7 +62,18 @@ husk_rt_accel husk_rt_build_tlas(husk_device* device, const husk_rt_instance* in
 	for (int i = 0; i < blas_count; ++i)
 		structures[(size_t)i] = cpp(blas[i]);
 	return { husk::rt::build_tlas(*cpp(device), inst.data(), count,
-	                              structures.data(), blas_count, cpp(stream)).id };
+	                              structures.data(), blas_count, cpp(stream), flags).id };
+}
+
+bool husk_rt_compact(husk_device* device, husk_rt_accel* accels, int count, husk_stream stream)
+{
+	std::vector<husk::rt::Accel> structures((size_t)count);
+	for (int i = 0; i < count; ++i)
+		structures[(size_t)i] = cpp(accels[i]);
+	const bool ok = husk::rt::compact(*cpp(device), structures.data(), count, cpp(stream));
+	for (int i = 0; i < count; ++i)
+		accels[i].id = structures[(size_t)i].id;
+	return ok;
 }
 
 uint64_t husk_rt_handle(husk_device* device, husk_rt_accel accel)

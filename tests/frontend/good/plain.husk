@@ -1,0 +1,26 @@
+/* Kernels without C++ features, a prototype, and awkward comments. */
+#include "shapes.h"
+
+typedef struct { float3 p; float w; uint id; } Item;   /* a * in a comment, */
+
+#define FIRST_TWO(v) (v).xy
+__constant float TABLE[2] = { 1.0f, 2.0f };
+
+__kernel void declared(__global float* out, const uint n);
+
+__kernel void items(
+	__global const Item* items,    // one, two
+	__global float* out,
+	const Item item /* , */,
+	float scale)
+{
+	__local float tile[64];
+	const uint i = get_global_id(0);
+	float4 v = float4(1.0f, 2.0f, 3.0f, 4.0f);
+	v.xyz = item.p * scale;
+	tile[get_local_id(0)] = dot(v.xyz, float3(1.0f)) + FIRST_TWO(v).x + TABLE[1];
+	barrier(CLK_LOCAL_MEM_FENCE);
+	out[i] = tile[0] + triangle_area(1.0f, 2.0f) + as_float(1u) + items[i].w;
+}
+
+__kernel void declared(__global float* out, const uint n) { out[n] = 1.0f; }

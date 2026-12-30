@@ -1,6 +1,7 @@
 /* OpenCL 1.2 backend. */
 
 #include "backend.h"
+#include "platform.h"
 
 /* Released buffers are destroyed at the next default-queue finish:
    Apple's runtime mishandles immediate release with work in flight. */
@@ -16,7 +17,6 @@
 #include <filesystem>
 #include <mutex>
 #include <thread>
-#include <unordered_set>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -83,15 +83,15 @@ static void check_error(cl_int error, const char* operation)
 		HUSK_ERROR("OpenCL error during %s: %s (%d)", operation, cl_error_name(error), error);
 }
 
-/* Bounded completion wait — the OpenCL twin of the Metal backend's
-   wait_stream: a faulted or wedged queue never completes its commands,
-   and an unbounded block freezes the host (and, through the driver's
-   submission locks, eventually the window server). Past the deadline
-   the work is dead: log and abandon. */
+/* Waits for completion with a deadline, like wait_stream in the Metal
+   backend. A hung queue never completes, and an unbounded wait would
+   block the host. After the deadline, the device is marked as failed. */
 #define HUSK_STREAM_WAIT_MS 10000
 
-static bool wait_event_bounded(cl_event evt, const char* operation)
+static bool wait_event_bounded(cl_event evt, const char* operation, Fault& fault)
 {
+	if (fault.raised())
+		return false;
 	int waited_us = 0;
 	while (waited_us < HUSK_STREAM_WAIT_MS * 1000) {
 		cl_int status = 0;
@@ -106,6 +106,7 @@ static bool wait_event_bounded(cl_event evt, const char* operation)
 			return true;
 		if (status < 0) {
 			check_error(status, operation);
+			fault.raise(std::string(operation) + ": " + cl_error_name(status));
 			return false;
 		}
 		/* Fine-grained at first, then coarse. */
@@ -116,12 +117,15 @@ static bool wait_event_bounded(cl_event evt, const char* operation)
 	HUSK_ERROR("%s: device work did not complete within %d ms "
 		"(faulted or wedged queue) — abandoning the wait",
 		operation, HUSK_STREAM_WAIT_MS);
+	fault.raise(std::string(operation) + ": work did not complete");
 	return false;
 }
 
 /* Bounded clFinish: a marker event stands in for the queue's tail. */
-static bool finish_queue_bounded(cl_command_queue queue, const char* operation)
+static bool finish_queue_bounded(cl_command_queue queue, const char* operation, Fault& fault)
 {
+	if (fault.raised())
+		return false;
 	cl_event evt = nullptr;
 	const cl_int err = clEnqueueMarkerWithWaitList(queue, 0, nullptr, &evt);
 	if (err != CL_SUCCESS) {
@@ -129,7 +133,7 @@ static bool finish_queue_bounded(cl_command_queue queue, const char* operation)
 		return false;
 	}
 	clFlush(queue);
-	const bool ok = wait_event_bounded(evt, operation);
+	const bool ok = wait_event_bounded(evt, operation, fault);
 	clReleaseEvent(evt);
 	return ok;
 }
@@ -409,7 +413,6 @@ public:
 	static constexpr size_t PROF_PENDING_CAP = 16384;
 
 	cl_mem m_zone_counters = nullptr;
-	std::unordered_set<std::string> m_uninjected_programs;  /* IL bypasses injection */
 
 	/* Buffer handles are generational: low 32 bits slot index + 1, high
 	   32 bits the slot's generation at allocation. Releasing bumps the
@@ -469,6 +472,8 @@ public:
 
 	void cleanup()
 	{
+		if (m_queue)
+			finish();
 		for (PendingDispatch& pending : m_pending)
 			clReleaseEvent(pending.event);
 		m_pending.clear();
@@ -522,6 +527,7 @@ public:
 	{
 		const char* src = source.c_str();
 		const size_t len = source.size();
+		const char* options = source_has_fast_math(source) ? "-cl-fast-relaxed-math" : nullptr;
 		cl_int err;
 		cl_program program = clCreateProgramWithSource(m_context, 1, &src, &len, &err);
 		if (err != CL_SUCCESS) {
@@ -529,7 +535,7 @@ public:
 			return nullptr;
 		}
 
-		err = clBuildProgram(program, 1, &m_device, nullptr, nullptr, nullptr);
+		err = clBuildProgram(program, 1, &m_device, options, nullptr, nullptr);
 
 		/* Always surface the build log: some implementations succeed
 		   with warnings that silently drop kernel functions. */
@@ -591,18 +597,6 @@ public:
 		return true;
 	}
 
-	/* the profile zone parameter is injected at translation, so the
-	   source text decides (matches the Metal backend) */
-	void note_injected(const std::string& name, const std::string& source)
-	{
-#ifdef HUSK_PROFILE
-		if (source.find("__husk_prof") == std::string::npos)
-			m_uninjected_programs.insert(name);
-#else
-		(void)name; (void)source;
-#endif
-	}
-
 	/* Load <name> from the program directory: cached binary if current,
 	   else compile the translated source and refresh the cache. */
 	bool load_program_from_directory(const std::string& name)
@@ -626,7 +620,7 @@ public:
 			HUSK_ERROR("failed to read program source: %s", src_path.c_str());
 			return false;
 		}
-		note_injected(name, source);
+		note_translation(name, source);
 
 		if (file_is_current(bin_path, src_path)) {
 			cl_program program = load_program_binary(bin_path);
@@ -704,13 +698,11 @@ public:
 		cl_program program = nullptr;
 		if (desc.il && desc.il_size && device_info.supports_il) {
 			program = build_il(desc.il, desc.il_size);
-			if (program)
-				m_uninjected_programs.insert(desc.name);
 		}
 		if (!program && desc.opencl) {
 			program = build_source(desc.opencl);
 			if (program)
-				note_injected(desc.name, desc.opencl);
+				note_translation(desc.name, desc.opencl);
 		}
 		if (!program) {
 			HUSK_ERROR("ensure_program: no usable representation for '%s'", desc.name);
@@ -769,8 +761,9 @@ public:
 		m_kernel_ids[full_name] = id;
 
 #ifdef HUSK_PROFILE
-		/* injected arg is last; bindings persist on the kernel object */
-		if (m_uninjected_programs.find(program_name) == m_uninjected_programs.end()) {
+		/* the counters are the last argument; bindings persist on the
+		   kernel object */
+		if (takes_zone_counters(program_name)) {
 			cl_uint num_args = 0;
 			clGetKernelInfo(kernel, CL_KERNEL_NUM_ARGS,
 				sizeof(num_args), &num_args, nullptr);
@@ -887,7 +880,7 @@ public:
 	{
 		std::string dir = path ? path : "";
 		if (!dir.empty() && std::filesystem::path(dir).is_relative())
-			dir = module_directory() + "/" + dir;
+			dir = platform::module_directory() + "/" + dir;
 		m_program_dir = dir;
 	}
 
@@ -895,7 +888,7 @@ public:
 	{
 		cl_program program = build_source(source);
 		if (!program) return false;
-		note_injected(name, source);
+		note_translation(name, source);
 		install_program(name, program);
 		return true;
 	}
@@ -904,7 +897,6 @@ public:
 	{
 		cl_program program = build_il(bytes, size);
 		if (!program) return false;
-		m_uninjected_programs.insert(name);
 		install_program(name, program);
 		return true;
 	}
@@ -1096,7 +1088,7 @@ public:
 			return false;
 		}
 		clFlush(m_queue);
-		const bool read_ok = wait_event_bounded(read_done, "drain_profile_counters");
+		const bool read_ok = wait_event_bounded(read_done, "drain_profile_counters", *fault());
 		clReleaseEvent(read_done);
 		if (!read_ok)
 			return false;
@@ -1211,9 +1203,14 @@ public:
 	{
 		cl_command_queue queue = resolve_stream(stream, "finish_stream");
 		if (!queue) return;
-		finish_queue_bounded(queue, "finish_stream");
-		if (queue == m_queue)
-			drain_retired();
+		finish_queue_bounded(queue, "finish_stream", *fault());
+		if (queue != m_queue)
+			return;
+		for (const StreamRecord& other : m_streams)
+			if (other.queue)
+				return;   /* the device may still use released objects */
+		finish_transfers();
+		drain_retired();
 	}
 
 	Buffer create_buffer(size_t size, MemFlag flags) override
@@ -1344,7 +1341,7 @@ public:
 			return {};
 		}
 		clFlush(m_transfer_queue);
-		const bool ok = wait_event_bounded(evt, "write_buffer");
+		const bool ok = wait_event_bounded(evt, "write_buffer", *fault());
 		clReleaseEvent(evt);
 		if (!ok) {
 			release_buffer(handle);
@@ -1365,7 +1362,7 @@ public:
 			return;
 		}
 		clFlush(m_queue);
-		wait_event_bounded(evt, "read_buffer");
+		wait_event_bounded(evt, "read_buffer", *fault());
 		clReleaseEvent(evt);
 	}
 
@@ -1381,7 +1378,7 @@ public:
 			return false;
 		}
 		clFlush(m_transfer_queue);
-		const bool ok = wait_event_bounded(evt, "update_buffer");
+		const bool ok = wait_event_bounded(evt, "update_buffer", *fault());
 		clReleaseEvent(evt);
 		return ok;
 	}
@@ -1447,12 +1444,26 @@ public:
 		m_free_mem_slots.push_back((uint32_t)(mem.id & 0xffffffffu) - 1);
 	}
 
+	/* Releases deferred objects once every queue is idle. After a fault
+	   the state of the queues is unknown, so the objects are kept. */
 	void drain_retired()
 	{
+		if (fault()->raised())
+			return;
 		std::lock_guard<std::mutex> lock(m_retired_mutex);
 		for (cl_mem mem : m_retired_mems)
 			clReleaseMemObject(mem);
 		m_retired_mems.clear();
+	}
+
+	size_t buffer_size(Buffer mem) override
+	{
+		const uint32_t slot = (uint32_t)(mem.id & 0xffffffffu);
+		const bool live = slot != 0 && slot <= m_mems.size() && m_mems[slot - 1].clmem &&
+			m_mems[slot - 1].generation == (uint32_t)(mem.id >> 32);
+		if (!live) return 0;
+		const DeviceMemRecord& record = m_mems[slot - 1];
+		return record.sparse ? record.sparse->reserved : record.size;
 	}
 
 	size_t total_allocated() const override
@@ -1473,18 +1484,18 @@ public:
 	void finish() override
 	{
 		if (!m_queue) return;
-		finish_queue_bounded(m_transfer_queue, "finish transfers");
+		finish_queue_bounded(m_transfer_queue, "finish transfers", *fault());
 		for (const StreamRecord& stream : m_streams)
 			if (stream.queue)
-				finish_queue_bounded(stream.queue, "finish stream");
-		finish_queue_bounded(m_queue, "finish");
+				finish_queue_bounded(stream.queue, "finish stream", *fault());
+		finish_queue_bounded(m_queue, "finish", *fault());
 		drain_retired();
 	}
 
 	void finish_transfers() override
 	{
 		if (!m_transfer_queue) return;
-		check_error(clFinish(m_transfer_queue), "finish transfers");
+		finish_queue_bounded(m_transfer_queue, "finish transfers", *fault());
 	}
 };
 

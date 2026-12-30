@@ -1,0 +1,93 @@
+/* Writes one result per built-in function, for comparison between
+   devices. */
+
+struct Counter {
+	uint state;
+	uint next()
+	{
+		state = state * 747796405u + 2891336453u;
+		return state >> 7;
+	}
+};
+
+template<typename T> T lerp(T a, T b, float t) { return a + (b - a) * t; }
+
+float sum(float2 v) { return v.x + v.y; }
+float sum(float3 v) { return v.x + v.y + v.z; }
+float sum(float4 v) { return v.x + v.y + v.z + v.w; }
+
+#define SLOTS 48
+
+__kernel void maths(__global const float* in, __global float* out, __global half* halves)
+{
+	const uint i = get_global_id(0);
+	const float x = in[i];
+	const float u = fabs(x) + 0.01f;
+	__global float* o = out + i * SLOTS;
+	uint n = 0;
+
+	o[n++] = sqrt(u);
+	o[n++] = rsqrt(u);
+	o[n++] = exp(x);
+	o[n++] = exp2(x);
+	o[n++] = log(u);
+	o[n++] = log2(u);
+	o[n++] = log10(u);
+	o[n++] = sin(x);
+	o[n++] = cos(x);
+	o[n++] = tan(x * 0.3f);
+	o[n++] = asin(clamp(x, -1.0f, 1.0f));
+	o[n++] = acos(clamp(x, -1.0f, 1.0f));
+	o[n++] = atan(x);
+	o[n++] = atan2(x, u);
+	o[n++] = sinh(x);
+	o[n++] = cosh(x);
+	o[n++] = tanh(x);
+	o[n++] = floor(x) + 2.0f * ceil(x) + 4.0f * trunc(x);
+	o[n++] = round(x + 0.1f);
+	o[n++] = fract(x);
+	o[n++] = sign(x) + 3.0f * step(0.5f, x);
+	o[n++] = pow(u, 1.7f);
+	o[n++] = fmod(x, 0.7f);
+	o[n++] = copysign(2.0f, x) + fmin(x, 0.2f) + fmax(x, 0.3f);
+	o[n++] = fma(x, x, 1.0f);
+	o[n++] = mix(1.0f, x, 0.25f);
+	o[n++] = smoothstep(-1.0f, 1.0f, x);
+	o[n++] = isnan(x / 0.5f) || isinf(x) ? 1.0f : 0.0f;
+
+	const float3 a = float3(x, 1.0f, -x);
+	const float3 b = float3(0.5f, u, 2.0f);
+	const float4 c = float4(a.yz, b.xz);
+	o[n++] = dot(a, b);
+	o[n++] = sum(cross(a, b));
+	o[n++] = length(a) + distance(a, b);
+	o[n++] = sum(normalize(b));
+	o[n++] = sum(lerp(a, b, 0.3f)) + lerp(x, u, 0.6f);
+	o[n++] = sum(clamp(c, -0.5f, 0.5f)) + sum(max(c, 0.1f)) + sum(min(a, b));
+	o[n++] = sum(mix(a, b, b)) + sum(pow(b, 2.0f)) + sum(fabs(a)) + sum(floor(b));
+	o[n++] = sum(1.0f / b) + sum(b / 2.0f) + sum(-a) + sum(a.xy * b.yz) + sum(c.yzw - a);
+
+	float4 v = c;
+	v.xy = v.zw;
+	v.yz += a.xy;
+	v.xyz *= 2.0f;
+	o[n++] = sum(v);
+
+	const int k = as_int(x) >> 20;
+	const uint bits = as_uint(x);
+	o[n++] = (float)(abs(k) % 1000) + (float)clz(bits >> 9) + (float)popcount(bits);
+	o[n++] = as_float(bits & 0x7f800000u);
+	const int3 j = clamp(int3(k, -k, 3) * 2 - int3(1), int3(-9), int3(9));
+	o[n++] = (float)(j.x + j.y + j.z);
+	const uint3 m = (uint3(bits, i, 7u) >> 3u) & uint3(255u);
+	o[n++] = (float)(m.x ^ m.y) + (float)max(m, uint3(9u)).z;
+
+	Counter counter = { i };
+	counter.next();
+	o[n++] = (float)(counter.next() % 4096u);
+
+	vstore_half(x, i, halves);
+	o[n++] = vload_half(i, halves);
+	while (n < SLOTS)
+		o[n++] = 0.0f;
+}

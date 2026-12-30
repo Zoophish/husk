@@ -1,0 +1,12 @@
+/* Invalid kernel declarations, reported only if the source has no other
+   errors. */
+
+#define KERNEL(name) __kernel void name(__global float* out) { out[0] = 0.0f; }
+KERNEL(from_macro)                                  // error: kernel 'from_macro' is declared by a macro
+
+namespace inner {
+__kernel void nested(__global float* out) {}        // error: kernel 'nested' must be at file scope
+}
+
+__kernel void unnamed(__global float*) {}           // error: kernel parameters need a name
+__kernel void sized(__local float* tile) {}         // error: declare a fixed-size __local array

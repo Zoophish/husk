@@ -1,0 +1,20 @@
+/* Work-item ids and a shared queue. */
+
+/* Work-item ids, with a size that is not a multiple of the group size. */
+__kernel void ids(__global uint4* out, const uint2 size)
+{
+	const uint x = get_global_id(0), y = get_global_id(1);
+	out[x + size.x * y] = uint4(
+		x + 1000u * y,
+		get_local_id(0) + 1000u * get_local_id(1),
+		get_group_id(0) + 1000u * get_group_id(1),
+		get_local_size(0) + 1000u * get_local_size(1));
+}
+
+/* Appends to a shared queue. The order is not defined. */
+__kernel void append_multiples(__global uint* queue, __global uint* length, const uint divisor)
+{
+	const uint i = get_global_id(0);
+	if (i % divisor == 0)
+		queue[atomic_inc(length)] = i;
+}

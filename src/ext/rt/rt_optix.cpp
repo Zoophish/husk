@@ -1,5 +1,5 @@
 #include "rt_backend.h"
-#include "../husk_cuda.h"
+#include "../../husk_cuda.h"
 
 #include <optix.h>
 #include <optix_stubs.h>
@@ -44,7 +44,7 @@ struct SbtRecord {
    reported by name, at a large cost. */
 static bool validating()
 {
-	static const bool on = getenv("HUSK_OPTIX_VALIDATE") != nullptr;
+	static const bool on = husk::validating() || getenv("HUSK_OPTIX_VALIDATE");
 	return on;
 }
 
@@ -77,6 +77,14 @@ static bool ptx_defines(const std::string& ptx, const char* name)
 			return true;
 	}
 	return false;
+}
+
+static unsigned build_flags(unsigned flags)
+{
+	/* OptiX has no low-memory build. It refuses fast trace together with fast build. */
+	return (flags & BUILD_FAST_BUILD ? OPTIX_BUILD_FLAG_PREFER_FAST_BUILD
+	                                 : OPTIX_BUILD_FLAG_PREFER_FAST_TRACE)
+	     | (flags & BUILD_ALLOW_COMPACTION ? OPTIX_BUILD_FLAG_ALLOW_COMPACTION : 0u);
 }
 
 class OptixRt final : public Backend, public cuda::Launcher {
@@ -146,13 +154,13 @@ public:
 	}
 
 	Accel build(const OptixBuildInput* inputs, unsigned count, Stream stream,
-	            const char* operation)
+	            unsigned flags, const char* operation)
 	{
 		CUstream s = ctx->stream(stream);
 		if (!s)
 			return {};
 		OptixAccelBuildOptions options = {};
-		options.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
+		options.buildFlags = build_flags(flags);
 		options.operation = OPTIX_BUILD_OPERATION_BUILD;
 		OptixAccelBufferSizes sizes = {};
 		if (!ox_check(optixAccelComputeMemoryUsage(m_context, &options, inputs, count, &sizes),
@@ -180,7 +188,7 @@ public:
 		return store(handle, output);
 	}
 
-	Accel build_blas(const Geometry* geometry, int count, Stream stream) override
+	Accel build_blas(const Geometry* geometry, int count, Stream stream, unsigned build_flags) override
 	{
 		std::vector<OptixBuildInput> inputs((size_t)count);
 		std::vector<CUdeviceptr> addresses((size_t)count);
@@ -229,11 +237,11 @@ public:
 				b.numSbtRecords = 1;
 			}
 		}
-		return build(inputs.data(), (unsigned)count, stream, "rt::build_blas");
+		return build(inputs.data(), (unsigned)count, stream, build_flags, "rt::build_blas");
 	}
 
 	Accel build_tlas(const Instance* instances, int count,
-	                 const Accel* blas, int blas_count, Stream stream) override
+	                 const Accel* blas, int blas_count, Stream stream, unsigned flags) override
 	{
 		std::vector<OptixTraversableHandle> handles((size_t)blas_count);
 		for (int i = 0; i < blas_count; ++i) {
@@ -278,9 +286,46 @@ public:
 		input.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
 		input.instanceArray.instances = instance_buffer;
 		input.instanceArray.numInstances = (unsigned)count;
-		const Accel result = build(&input, 1, stream, "rt::build_tlas");
+		const Accel result = build(&input, 1, stream, flags, "rt::build_tlas");
 		ctx->retire(stream, instance_buffer);
 		return result;
+	}
+
+	bool compact(Accel* accels, int count, Stream stream) override
+	{
+		CUstream s = ctx->stream(stream);
+		const CUdeviceptr emitted = s ? ctx->alloc((size_t)count * 8) : 0;
+		if (!emitted) {
+			log_error("rt::compact: buffer allocation failed");
+			return false;
+		}
+		bool ok = true;
+		for (int i = 0; ok && i < count; ++i) {
+			const AccelRecord* record = resolve(accels[i], "rt::compact");
+			OptixAccelEmitDesc desc = {};
+			desc.result = emitted + (CUdeviceptr)i * 8;
+			desc.type = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
+			ok = record && ox_check(optixAccelEmitProperty(m_context, s, record->handle, &desc),
+				"rt::compact");
+		}
+		std::vector<uint64_t> bytes((size_t)count);
+		ok = ok && ctx->download(bytes.data(), emitted, bytes.size() * 8, stream) && ctx->finish(stream);
+		ctx->retire(stream, emitted);
+		for (int i = 0; ok && i < count; ++i) {
+			const AccelRecord from = *resolve(accels[i], "rt::compact");
+			const CUdeviceptr buffer = ctx->alloc((size_t)bytes[(size_t)i]);
+			OptixTraversableHandle handle = 0;
+			ok = buffer && ox_check(optixAccelCompact(m_context, s, from.handle, buffer,
+				(size_t)bytes[(size_t)i], &handle), "rt::compact");
+			if (!ok) {
+				ctx->retire(stream, buffer);
+				break;
+			}
+			forget(accels[i]);
+			ctx->retire(stream, from.buffer);
+			accels[i] = store(handle, buffer);
+		}
+		return ok;
 	}
 
 	bool inline_queries() override { return false; }
@@ -296,9 +341,16 @@ public:
 		AccelRecord* record = resolve(accel, "rt::release");
 		if (!record) return;
 		ctx->retire({}, record->buffer);
-		record->buffer = 0;
-		record->handle = 0;
-		record->generation++;
+		forget(accel);
+	}
+
+	/* Invalidates a handle that resolves. */
+	void forget(Accel accel)
+	{
+		AccelRecord& record = m_records[(size_t)(accel.id & 0xffffffffu) - 1];
+		record.buffer = 0;
+		record.handle = 0;
+		record.generation++;
 		m_free_slots.push_back((uint32_t)(accel.id & 0xffffffffu) - 1);
 	}
 

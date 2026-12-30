@@ -1,6 +1,8 @@
-/* Metal backend. Compiled as Objective-C++ with ARC. */
+/* Metal 3 backend, for systems before macOS 26. husk_metal4.mm is the
+   backend for later ones. Compiled as Objective-C++ with ARC. */
 
 #include "backend.h"
+#include "platform.h"
 
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
@@ -50,6 +52,12 @@ static EnumeratedDevices& enumerated()
 {
 	static EnumeratedDevices cache = [] {
 		EnumeratedDevices found;
+		if (validating()) {
+			/* Metal reads these variables when the process first uses it. */
+			setenv("MTL_DEBUG_LAYER", "1", 0);
+			setenv("MTL_SHADER_VALIDATION", "1", 0);
+			setenv("MTL_SHADER_VALIDATION_REPORT_TO_STDERR", "1", 0);
+		}
 		@autoreleasepool {
 		NSArray<id<MTLDevice>>* all = MTLCopyAllDevices();
 		for (id<MTLDevice> device in all) {
@@ -58,7 +66,7 @@ static EnumeratedDevices& enumerated()
 			info.enum_index = (int)found.devices.size();
 			snprintf(info.name, sizeof(info.name), "%s", device.name.UTF8String);
 			snprintf(info.vendor, sizeof(info.vendor), "Apple");
-			snprintf(info.version, sizeof(info.version), "Metal");
+			snprintf(info.version, sizeof(info.version), "Metal 3");
 			info.type = DeviceType::GPU;
 			info.global_mem_bytes = (size_t)device.recommendedMaxWorkingSetSize;
 			info.max_alloc_bytes = (size_t)device.maxBufferLength;
@@ -67,6 +75,7 @@ static EnumeratedDevices& enumerated()
 			info.can_compile_source = true;
 			info.supports_il = true;  /* metallib via load_program_il */
 			info.unified_memory = device.hasUnifiedMemory;
+			info.share_alignment = info.unified_memory ? (size_t)getpagesize() : 0;
 			info.sparse_chunk_bytes = placement_sparse_available() ? SPARSE_CHUNK_BYTES : 0;
 
 			found.infos.push_back(info);
@@ -144,7 +153,8 @@ struct DeviceMemRecord {
 	std::unique_ptr<SparseMapping> sparse;  /* null for ordinary buffers */
 
 	/* Bytes counted in total_allocated. */
-	size_t held() const { return sparse ? 0 : size; }
+	size_t held() const { return sparse || shared ? 0 : size; }
+	bool shared = false;    /* memory of the caller's */
 };
 
 /* Metal binds arguments on the encoder per dispatch, so set_* calls
@@ -278,6 +288,9 @@ public:
 	   runs outside the lock, so a commit from any thread never stalls a
 	   dispatch that holds no lock. */
 	std::mutex m_order_mutex;
+	/* only used where the system has them, see @available below */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
 	id<MTL4CommandQueue> m_map_queue = nil;
 	id<MTLSharedEvent> m_map_event = nil;
 	id<MTLSharedEvent> m_submit_event = nil;
@@ -289,6 +302,7 @@ public:
 	   placement heaps backing its pages; those must be in a residency
 	   set attached to the queue or reads return zero. */
 	id<MTLResidencySet> m_slab_residency = nil;
+#pragma clang diagnostic pop
 
 	StreamState m_default_stream;
 	std::vector<StreamState> m_streams;
@@ -416,9 +430,7 @@ public:
 			id<MTLLibrary> library =
 				image.empty() ? nil : build_il(image.data(), image.size());
 			if (library) {
-#ifdef HUSK_PROFILE
-				m_injected_programs.insert(name);
-#endif
+				note_injected(name, read_file_string(stem + ".metal"));
 				m_programs[name] = library;
 				HUSK_INFO("loaded program: %s", name.c_str());
 				return true;
@@ -446,6 +458,7 @@ public:
 	/* MSL injection happened at translation, so the source text decides */
 	void note_injected(const std::string& name, const std::string& source)
 	{
+		note_translation(name, source);
 #ifdef HUSK_PROFILE
 		if (source.find("__husk_prof") != std::string::npos)
 			m_injected_programs.insert(name);
@@ -470,11 +483,8 @@ public:
 		id<MTLLibrary> library = nil;
 		if (desc.il && desc.il_size) {
 			library = build_il(desc.il, desc.il_size);
-#ifdef HUSK_PROFILE
-			/* metallibs come from the same profile build */
-			if (library)
-				m_injected_programs.insert(desc.name);
-#endif
+			if (library && desc.msl)
+				note_injected(desc.name, desc.msl);
 		}
 		if (!library && desc.msl) {
 			library = build_source(desc.msl);
@@ -578,7 +588,7 @@ public:
 			m_mems[slot].buffer = buffer;
 			m_mems[slot].size = size;
 		} else {
-			m_mems.push_back(DeviceMemRecord{ buffer, size, 0, nullptr });
+			m_mems.push_back(DeviceMemRecord{ buffer, size, 0, nullptr, false });
 			slot = (uint32_t)m_mems.size() - 1;
 		}
 		m_mems[slot].sparse.reset(sparse);
@@ -686,7 +696,7 @@ public:
 	{
 		std::string dir = path ? path : "";
 		if (!dir.empty() && std::filesystem::path(dir).is_relative())
-			dir = module_directory() + "/" + dir;
+			dir = platform::module_directory() + "/" + dir;
 		m_program_dir = dir;
 	}
 
@@ -759,6 +769,20 @@ public:
 	                const size_t* global_work_offset,
 	                Stream stream) override
 	{
+		return dispatch(kernel, work_dim, global_work_size, local_work_size, global_work_offset, stream, nil, 0);
+	}
+
+	bool run_kernel_indirect(Kernel kernel, unsigned work_dim, Buffer args, size_t offset,
+	                         const size_t* max_global_work_size, const size_t* local_work_size,
+	                         Stream stream) override
+	{
+		DeviceMemRecord* counts = resolve_mem_record(args, "run_kernel_indirect");
+		return counts && dispatch(kernel, work_dim, max_global_work_size, local_work_size, nullptr, stream, counts->buffer, offset);
+	}
+
+	bool dispatch(Kernel kernel, unsigned work_dim, const size_t* global_work_size, const size_t* local_work_size,
+	              const size_t* global_work_offset, Stream stream, id<MTLBuffer> counts, size_t counts_offset)
+	{
 		KernelRecord* record = resolve_kernel(kernel, "run_kernel");
 		if (!record) return false;
 		StreamState* s = resolve_stream(stream, "run_kernel");
@@ -816,12 +840,18 @@ public:
 			threadgroup = MTLSizeMake(16, 16, 1);
 		}
 
-		[encoder dispatchThreads:grid threadsPerThreadgroup:threadgroup];
+		if (counts)
+			[encoder dispatchThreadgroupsWithIndirectBuffer:counts indirectBufferOffset:counts_offset threadsPerThreadgroup:threadgroup];
+		else
+			[encoder dispatchThreads:grid threadsPerThreadgroup:threadgroup];
 		[encoder endEncoding];
 		{
 			const std::string name = record->name;
 			const bool log = gpu_log_enabled();
+			const std::shared_ptr<Fault> fault = this->fault();
 			[command_buffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+				if (cb.error)
+					fault->raise(name + ": " + cb.error.localizedDescription.UTF8String);
 				if (cb.error)
 					HUSK_ERROR("%s: command buffer failed: %s", name.c_str(),
 						cb.error.localizedDescription.UTF8String);
@@ -1016,6 +1046,35 @@ public:
 			HUSK_INFO("create_buffer %zu MB: touched in %.1f ms", size >> 20, touch_ms);
 		}
 		return store_mem(buffer, size);
+	}
+
+	Buffer share_buffer(void* data, size_t size, MemFlag flags) override
+	{
+		(void)flags;
+		id<MTLBuffer> buffer = [m_device newBufferWithBytesNoCopy:data length:size
+			options:MTLResourceStorageModeShared deallocator:nil];
+		if (!buffer) {
+			HUSK_ERROR("share_buffer: Metal refused %zu bytes at %p", size, data);
+			return {};
+		}
+		const Buffer mem = store_mem(buffer, size);
+		m_total_allocated -= size;
+		m_mems[(uint32_t)(mem.id & 0xffffffffu) - 1].shared = true;
+		return mem;
+	}
+
+	void* host_pointer(Buffer mem) override
+	{
+		DeviceMemRecord* record = resolve_mem_record(mem, "host_pointer");
+		return record && !record->sparse ? record->buffer.contents : nullptr;
+	}
+
+	size_t buffer_size(Buffer mem) override
+	{
+		const uint32_t slot = (uint32_t)(mem.id & 0xffffffffu);
+		const uint32_t generation = (uint32_t)(mem.id >> 32);
+		return slot && slot <= m_mems.size() && m_mems[slot - 1].buffer && m_mems[slot - 1].generation == generation
+			? m_mems[slot - 1].size : 0;
 	}
 
 	/* ---- Sparse buffers ---- */
@@ -1433,7 +1492,10 @@ public:
 			}
 			}
 		}
+		if (record->shared)
+			finish();
 		m_total_allocated -= record->held();
+		record->shared = false;
 		record->buffer = nil;
 		record->size = 0;
 		record->sparse.reset();

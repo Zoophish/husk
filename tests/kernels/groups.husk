@@ -1,0 +1,87 @@
+/* Work groups, structs with padding, and atomics. */
+
+struct Point {
+	float3 position;
+	float weight;
+	uint2 cell;
+};
+
+/* Value and buffer arguments, and structs with padding. */
+__kernel void arguments(
+	__global const Point* points,
+	const float scale,
+	const Point bias,
+	__global Point* out,
+	const uint count)
+{
+	const uint i = get_global_id(0);
+	if (i >= count)
+		return;
+	Point p = points[i];
+	p.position = p.position * scale + bias.position;
+	p.weight += bias.weight;
+	p.cell += bias.cell;
+	out[i] = p;
+}
+
+/* A parallel sum with a barrier after each step. */
+__kernel void block_sum(__global const uint* in, __global uint* out)
+{
+	__local uint tile[64];
+	const uint l = get_local_id(0);
+	tile[l] = in[get_global_id(0)];
+	barrier(CLK_LOCAL_MEM_FENCE);
+	for (uint s = get_local_size(0) / 2; s > 0; s >>= 1) {
+		if (l < s)
+			tile[l] += tile[l + s];
+		barrier(CLK_LOCAL_MEM_FENCE);
+	}
+	if (l == 0)
+		out[get_group_id(0)] = tile[0];
+}
+
+/* Passes values around the group, one place per barrier. */
+__kernel void rotate(__global uint* out)
+{
+	__local uint ring[64];
+	const uint l = get_local_id(0);
+	uint value = get_global_id(0);
+	for (int round = 0; round < 5; ++round) {
+		ring[l] = value;
+		barrier(CLK_LOCAL_MEM_FENCE);
+		value = ring[(l + 1u) % get_local_size(0)];
+		barrier(CLK_LOCAL_MEM_FENCE);
+	}
+	out[get_global_id(0)] = value;
+}
+
+/* Invalid: odd items skip the barrier. Runs on the native backend only,
+   which reports the error. */
+__kernel void diverge(__global uint* out)
+{
+	if (get_local_id(0) % 2u == 0u)
+		barrier(CLK_LOCAL_MEM_FENCE);
+	out[get_global_id(0)] = 1u;
+}
+
+__kernel void atomics(__global uint* u, __global int* s)
+{
+	const uint i = get_global_id(0);
+	atomic_add(&u[0], i);
+	atomic_min(&u[1], i + 5u);
+	atomic_max(&u[2], i);
+	atomic_or(&u[3], 1u << (i % 32u));
+	atomic_and(&u[4], ~(1u << (i % 16u)));
+	atomic_cmpxchg(&u[5], i, i + 1u);
+	atomic_add(&s[0], -(int)i);
+	atomic_min(&s[1], -(int)i);
+	atomic_max(&s[2], (int)i - 10);
+	__local uint total;
+	if (get_local_id(0) == 0)
+		atomic_xchg(&total, 0u);
+	barrier(CLK_LOCAL_MEM_FENCE);
+	atomic_inc(&total);
+	barrier(CLK_LOCAL_MEM_FENCE);
+	if (get_local_id(0) == 0)
+		atomic_add(&u[6], total);
+}

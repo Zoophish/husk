@@ -1,0 +1,5 @@
+__kernel void scale_add(__global const float* a, __global float* out, const float scale)
+{
+	const uint i = get_global_id(0);
+	out[i] = a[i] * scale + (float)i;
+}

@@ -1,0 +1,57 @@
+/* Loops without a limit cause a warning. */
+
+#define MAX_ROUNDS 64u
+
+struct Node {
+	uint next;
+	uint count;
+};
+
+__kernel void limited(__global const Node* nodes, __global uint* out, const uint n)
+{
+	uint sum = 0;
+	for (uint i = 0; i < n; ++i)
+		sum += i;
+	for (int k = 5; k >= 0; k--)
+		sum += (uint)k;
+	for (uint s = n; s > 0; s >>= 1)
+		sum += s;
+
+	uint node = get_global_id(0);
+	for (uint round = 0; round < MAX_ROUNDS && nodes[node].next != node; ++round)
+		node = nodes[node].next;
+
+	uint rounds = 0;
+	while (true) {
+		node = nodes[node].next;
+		if (node == 0 || ++rounds == MAX_ROUNDS)
+			break;
+	}
+
+	uint stack[8];
+	int top = 0;
+	stack[top++] = node;
+	while (top > 0)
+		sum += stack[--top];
+	out[get_global_id(0)] = sum;
+}
+
+__kernel void unlimited(__global const Node* nodes, __global uint* out)
+{
+	uint node = get_global_id(0), sum = 0;
+	while (node != 0)                               // warning: this loop may never end
+		node = nodes[node].next;
+	for (uint i = 0; i < nodes[node].count; ++i)    // warning: this loop may never end
+		sum += i;
+	for (;;) {                                      // warning: this loop may never end
+		if (atomic_cmpxchg(out, 0u, 1u) == 0u)
+			break;
+	}
+	do {                                            // warning: this loop may never end
+		node = nodes[node].next;
+		for (uint i = 0; i < 4u; ++i)
+			if (i == 3u)
+				break;
+	} while (nodes[node].next != node);
+	out[1] = sum;
+}

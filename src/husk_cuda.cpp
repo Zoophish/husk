@@ -1,4 +1,5 @@
 #include "backend.h"
+#include "platform.h"
 #include "husk_cuda.h"
 
 #include <cstdio>
@@ -38,7 +39,14 @@ typedef struct CUevent_st*  CUevent;
 
 enum {
 	CUDA_SUCCESS = 0,
+	CUDA_ERROR_ECC_UNCORRECTABLE = 214,
 	CUDA_ERROR_NOT_READY = 600,
+	CUDA_ERROR_ILLEGAL_ADDRESS = 700,
+	CUDA_ERROR_LAUNCH_TIMEOUT = 702,
+	CUDA_ERROR_CONTEXT_IS_DESTROYED = 709,
+	CUDA_ERROR_ASSERT = 710,
+	CUDA_ERROR_HARDWARE_STACK_ERROR = 714,   /* 700 to 719: faults in a kernel */
+	CUDA_ERROR_LAUNCH_FAILED = 719,
 
 	CU_ATTR_MAX_THREADS_PER_BLOCK = 1,
 	CU_ATTR_MULTIPROCESSOR_COUNT = 16,
@@ -303,6 +311,17 @@ static bool cu_check(CUresult result, const char* operation)
 	return false;
 }
 
+/* Errors that make the context unusable. */
+static bool is_fatal(CUresult result)
+{
+	return result == CUDA_ERROR_ECC_UNCORRECTABLE ||
+	       result == CUDA_ERROR_ILLEGAL_ADDRESS ||
+	       result == CUDA_ERROR_LAUNCH_TIMEOUT ||
+	       result == CUDA_ERROR_CONTEXT_IS_DESTROYED ||
+	       result == CUDA_ERROR_ASSERT ||
+	       (result >= CUDA_ERROR_HARDWARE_STACK_ERROR && result <= CUDA_ERROR_LAUNCH_FAILED);
+}
+
 static bool driver_ready()
 {
 	static const bool ready = [] {
@@ -396,6 +415,7 @@ static std::string nvrtc_compile(const char* name, const char* source,
                                  const char* const* header_names = nullptr,
                                  int header_count = 0)
 {
+	const CompileTimer timer("program", name);
 	NvrtcApi& rtc = nvrtc();
 	nvrtcProgram program = nullptr;
 	nvrtcResult result = rtc.nvrtcCreateProgram(&program, source, name,
@@ -415,6 +435,8 @@ static std::string nvrtc_compile(const char* name, const char* source,
 	/* default-device mirrors OpenCL: functions and file-scope tables
 	   are device code without annotation */
 	std::vector<const char*> options = { arch, "--device-as-default-execution-space" };
+	if (source_has_fast_math(source))
+		options.push_back("--use_fast_math");
 	for (int i = 0; i < extra_count; ++i)
 		options.push_back(extra_options[i]);
 	result = rtc.nvrtcCompileProgram(program, (int)options.size(), options.data());
@@ -566,7 +588,7 @@ struct KernelRecord {
 	int max_threads;  /* per block, from the JIT'd function */
 	std::vector<StagedArg> args;
 	std::string name;
-	bool zone_counters;  /* entry carries the injected parameter */
+	bool zone_counters;  /* the entry takes the counter buffer */
 	bool external;  /* dispatched by the launcher */
 };
 
@@ -617,7 +639,6 @@ public:
 	std::string m_program_dir;
 
 	std::unordered_map<std::string, CUmodule> m_modules;
-	std::unordered_map<std::string, bool> m_injected_modules;
 	std::unordered_map<std::string, std::string> m_sources;   /* translations */
 	cuda::Launcher* m_launcher = nullptr;
 	CUdeviceptr m_zone_counters = 0;
@@ -647,6 +668,15 @@ public:
 	void current()
 	{
 		driver().cuCtxSetCurrent(m_ctx);
+	}
+
+	/* Like husk::cu_check, but marks the device as failed on a fatal
+	   error. */
+	bool cu_check(CUresult result, const char* operation)
+	{
+		if (is_fatal(result))
+			fault()->raise(std::string(operation) + ": " + cu_error(result));
+		return husk::cu_check(result, operation);
 	}
 
 	bool initialize(int ordinal)
@@ -754,9 +784,6 @@ public:
 		}
 		if (info_log[0])
 			HUSK_INFO("ptx load log for '%s':\n%s", name.c_str(), info_log);
-#ifdef HUSK_PROFILE
-		m_injected_modules[name] = image.find("husk_prof") != std::string::npos;
-#endif
 		m_modules[name] = module;
 		if (m_launcher)
 			m_launcher->forget(name.c_str());
@@ -766,6 +793,7 @@ public:
 	void remember_source(const std::string& name, const std::string& source)
 	{
 		m_sources[name] = source;
+		note_translation(name, source);
 	}
 
 	bool launcher_claims(const char* program, const char* kernel)
@@ -779,7 +807,7 @@ public:
 	{
 		std::string dir = path ? path : "";
 		if (!dir.empty() && std::filesystem::path(dir).is_relative())
-			dir = module_directory() + "/" + dir;
+			dir = platform::module_directory() + "/" + dir;
 		m_program_dir = dir;
 	}
 
@@ -921,10 +949,8 @@ public:
 				CU_FUNC_ATTR_MAX_THREADS_PER_BLOCK, function);
 		}
 
-		const auto injected_it = m_injected_modules.find(program);
-		const bool zone_counters =
-			injected_it != m_injected_modules.end() && injected_it->second;
-		m_kernels.push_back(KernelRecord{ function, max_threads, {}, full_name, zone_counters, external });
+		m_kernels.push_back(KernelRecord{ function, max_threads, {}, full_name,
+			takes_zone_counters(program), external });
 		m_kernel_names.push_back(full_name);
 		const uint64_t id = (uint64_t)m_kernels.size();
 		m_kernel_ids[full_name] = id;
@@ -1072,7 +1098,7 @@ public:
 			offset[d] = (uint32_t)global_work_offset[d];
 
 		/* One pointer per argument in argument order; the zone counter
-		   pointer and global work offset trail, matching the dialect's
+		   pointer and global work offset trail, matching the kernel tool's
 		   entry rewrite. The driver reads only as many entries as the
 		   entry declares, so the extras are inert where absent. The
 		   launcher's entries take the same sequence packed as a struct. */
@@ -1139,9 +1165,7 @@ public:
 				(unsigned)(global[2] / block[2]),
 				(unsigned)block[0], (unsigned)block[1], (unsigned)block[2],
 				0, s, params.data(), nullptr);
-			launched = result == CUDA_SUCCESS;
-			if (!launched)
-				HUSK_ERROR("run_kernel %s: %s", record->name.c_str(), cu_error(result));
+			launched = cu_check(result, ("run_kernel " + record->name).c_str());
 		}
 		if (!launched) {
 			if (prof_start) driver().cuEventDestroy(prof_start);
@@ -1161,7 +1185,7 @@ public:
 
 	/* Staged arguments laid out as the entry's parameter struct:
 	   natural alignment, the zone counter pointer and the global work
-	   offset trailing, matching the dialect's entry rewrite. */
+	   offset trailing, matching the kernel tool's entry rewrite. */
 	bool pack_params(KernelRecord& record, const uint32_t* offset,
 	                 std::vector<unsigned char>& out)
 	{
@@ -1258,6 +1282,15 @@ public:
 			return false;
 		current();
 		return cu_check(driver().cuMemcpyHtoDAsync(dst, data, bytes, s), "cuda::Context::upload");
+	}
+
+	bool download(void* data, CUdeviceptr src, size_t bytes, Stream stream) override
+	{
+		CUstream s;
+		if (!resolve_cu_stream(stream, "cuda::Context::download", &s))
+			return false;
+		current();
+		return cu_check(driver().cuMemcpyDtoHAsync(data, src, bytes, s), "cuda::Context::download");
 	}
 
 	void retire(Stream stream, CUdeviceptr ptr) override
@@ -1588,6 +1621,8 @@ public:
 		current();
 		m_total_allocated -= record->held();
 		if (record->sparse) {
+			/* freeing waits for pending work, but unmapping does not */
+			cu_check(driver().cuCtxSynchronize(), "release_buffer");
 			for (size_t i = 0; i < record->sparse->committed.size(); ++i)
 				if (record->sparse->committed[i])
 					unmap_chunk(*record, i);
@@ -1694,6 +1729,7 @@ public:
 		DeviceMemRecord* record = resolve_sparse(mem, offset, size, &first, &end, "decommit_buffer");
 		if (!record) return false;
 		current();
+		cu_check(driver().cuCtxSynchronize(), "decommit_buffer");
 		for (size_t i = first; i < end; ++i) {
 			if (!record->sparse->committed[i])
 				continue;
@@ -1712,6 +1748,14 @@ public:
 	size_t total_allocated() const override
 	{
 		return m_total_allocated;
+	}
+
+	size_t buffer_size(Buffer mem) override
+	{
+		const uint32_t slot = handle_slot(mem.id);
+		const bool live = slot < m_mems.size() && m_mems[slot].ptr &&
+			m_mems[slot].generation == handle_generation(mem.id);
+		return live ? m_mems[slot].size : 0;
 	}
 
 	/* ---- Queue ---- */

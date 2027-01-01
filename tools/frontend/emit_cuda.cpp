@@ -15,32 +15,33 @@ static void emit_plain(const Entry& entry, const EmitOptions& options, Translati
 	t.edits.push_back({ { file, entry.whole.end, entry.whole.end }, "\n#endif\n" });
 }
 
-/* Emits a __kernel_rt entry as an OptiX raygen program, compiled with
-   HUSK_OPTIX_ENTRY_<name> defined. The parameters become a struct,
-   __husk_params, which is unpacked into locals with the original names.
-   The runtime packs arguments with the same layout. */
+/* Emits a __kernel_rt entry as an OptiX raygen program, compiled when
+   HUSK_OPTIX is defined. The parameters become a struct, __<name>_launch,
+   which is unpacked into locals with the original names. The runtime packs
+   arguments with the same layout. */
 static void emit_raygen(const Entry& entry, const EmitOptions& options, Translation& t)
 {
 	const std::string params = "__" + entry.name + "_params";
-	std::string members, locals, defines;
+	const std::string launch = "__" + entry.name + "_launch";
+	std::string members, locals;
 	for (const Parameter& p : entry.parameters) {
 		const std::string type = p.is_buffer
 			? std::string(p.is_const ? "const " : "") + p.type + "*" : p.type;
 		members += "\t" + type + " " + p.name + ";\n";
 		locals += std::string("\t") + (p.is_const && !p.is_buffer ? "const " : "") +
-			type + " " + p.name + " = __husk_params." + p.name + ";\n";
+			type + " " + p.name + " = " + launch + "." + p.name + ";\n";
 	}
 	if (options.profile) {
 		members += "\tuint* __husk_prof;\n";
-		defines = "#define __husk_prof (__husk_params.__husk_prof)\n";
+		locals += "\tuint* __husk_prof = " + launch + ".__husk_prof;\n";
 	}
 	members += "\t__husk_launch_item __item;\n";
-	locals += "\tconst __husk_launch_item __item = __husk_params.__item;\n";
+	locals += "\tconst __husk_launch_item __item = " + launch + ".__item;\n";
 
 	t.edits.push_back({ { entry.whole.file, entry.whole.begin, entry.body },
-		"\n#ifdef HUSK_OPTIX_ENTRY_" + entry.name + "\n"
+		"\n#ifdef HUSK_OPTIX\n"
 		"struct " + params + " {\n" + members + "};\n"
-		"extern \"C\" { __constant__ " + params + " __husk_params; }\n" + defines +
+		"extern \"C\" { __constant__ " + params + " " + launch + "; }\n"
 		"extern \"C\" __global__ void __raygen__" + entry.name + "()\n{\n" + locals });
 	t.edits.push_back({ { entry.whole.file, entry.whole.end, entry.whole.end }, "\n#endif\n" });
 }

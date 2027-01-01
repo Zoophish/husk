@@ -356,11 +356,11 @@ public:
 
 	/* ---- Launcher ---- */
 
-	/* The kernel tool emits a __kernel_rt entry under this define. */
+	/* The kernel tool gives a __kernel_rt entry this name. */
 	bool claims(const char* program, const char* kernel, const std::string& source) override
 	{
 		(void)program;
-		const std::string token = std::string("HUSK_OPTIX_ENTRY_") + kernel;
+		const std::string token = std::string("__raygen__") + kernel;
 		size_t pos = 0;
 		while ((pos = source.find(token, pos)) != std::string::npos) {
 			pos += token.size();
@@ -387,15 +387,18 @@ public:
 
 	bool create_pipeline(const cuda::Launch& launch, const std::string& key, Pipeline& p)
 	{
-		const std::string entry = std::string("-DHUSK_OPTIX_ENTRY_") + launch.kernel;
-		const char* options[] = { "-DHUSK_OPTIX", entry.c_str(), "--relocatable-device-code=true" };
-		std::vector<const char*> headers, names;
-		for (int i = 0; i < optix_device_header_count; ++i) {
-			headers.push_back(optix_device_headers[i].text);
-			names.push_back(optix_device_headers[i].name);
+		std::string ptx = ctx->prebuilt(launch.program, "optix.ptx");
+		if (ptx.empty()) {
+			/* the options of cmake/husk_ext_rt.cmake */
+			const char* options[] = { "-DHUSK_OPTIX", "--relocatable-device-code=true" };
+			std::vector<const char*> headers, names;
+			for (int i = 0; i < optix_device_header_count; ++i) {
+				headers.push_back(optix_device_headers[i].text);
+				names.push_back(optix_device_headers[i].name);
+			}
+			ptx = ctx->compile(key.c_str(), launch.source->c_str(),
+				options, 2, headers.data(), names.data(), (int)headers.size());
 		}
-		const std::string ptx = ctx->compile(key.c_str(), launch.source->c_str(),
-			options, 3, headers.data(), names.data(), (int)headers.size());
 		if (ptx.empty())
 			return false;
 
@@ -412,7 +415,8 @@ public:
 		pipeline_options.exceptionFlags = validating()
 			? OPTIX_EXCEPTION_FLAG_STACK_OVERFLOW | OPTIX_EXCEPTION_FLAG_TRACE_DEPTH
 			: OPTIX_EXCEPTION_FLAG_NONE;
-		pipeline_options.pipelineLaunchParamsVariableName = "__husk_params";
+		const std::string params = std::string("__") + launch.kernel + "_launch";
+		pipeline_options.pipelineLaunchParamsVariableName = params.c_str();
 		pipeline_options.usesPrimitiveTypeFlags =
 			OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE | OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM;
 

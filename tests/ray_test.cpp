@@ -220,6 +220,18 @@ void test_against_all(Device& d, const Scene& scene, const std::vector<Ray>& ray
 		const Result &a = known.back(), &b = known_lifted.back();
 		known_both.push_back(b.found && (!a.found || b.t < a.t) ? b : a);
 	}
+	const Kernel any = d.get_kernel(husk_programs::rays, "trace_any");
+	const size_t n = rays.size();
+	const Buffer in = upload(d, rays), out = d.create_buffer(n * 4, MemFlag::READ_WRITE);
+	expect(d.set_args(any, out, FAR, in, 1u, scene.handle) && d.run_kernel(any, 1, &n, nullptr),
+		"rays: dispatch of a second kernel");
+	d.release_buffer(in);
+	const auto hits = download<uint32_t>(d, out, n);
+	bool same = true;
+	for (size_t i = 0; i < n; ++i)
+		same = same && hits[i] == (known[i].found & 2);
+	expect(same, "rays: a second kernel in the program");
+
 	const std::vector<Ray> at_box = { { { 0.0f, 0.0f, 50.0f }, { 0, 0, -1 } } };
 	expect(!trace(d, scene, "trace", at_box, 4)[0].found, "rays: boxes ignored");
 	expect(disagreements(ground, known) == 0, "rays: nearest of all triangles");

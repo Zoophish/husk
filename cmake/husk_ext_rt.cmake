@@ -105,6 +105,10 @@ if(HUSK_BACKEND_CUDA)
 		"${HUSK_OPTIX_INCLUDE_DIR};${CMAKE_CURRENT_SOURCE_DIR}/src/ext/rt/cuda_shim")
 	_husk_optix_embed(husk)
 	husk_language_compat(cuda src/ext/rt/rt_cuda_compat.h)
+	# the ray kernels of a program, which the ordinary compile leaves out
+	husk_language_binary(cuda optix.ptx
+		husk_kernel_tool <SOURCE> --lang cuda --compile -o <OUTPUT>
+		-- -DHUSK_OPTIX --relocatable-device-code=true "-I${HUSK_OPTIX_INCLUDE_DIR}")
 	if(WIN32)
 		target_link_libraries(husk PRIVATE cfgmgr32)  # optix_stubs.h locates the driver
 	endif()

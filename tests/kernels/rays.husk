@@ -12,3 +12,12 @@ __kernel_rt void trace(__global const rt_accel* scene, __global const Ray* rays,
 	found |= rt_any(scene, ray, mask) ? 2u : 0u;
 	store(&results[i], hit, found, 0u);
 }
+
+/* A second ray kernel in the program, with other parameters. */
+__kernel_rt void trace_any(__global uint* found, const float tmax, __global const Ray* rays,
+                           const uint mask, __global const rt_accel* scene)
+{
+	const uint i = get_global_id(0);
+	const rt_ray ray = { rays[i].origin, 0.0f, rays[i].direction, tmax };
+	found[i] = rt_any(scene, ray, mask) ? 2u : 0u;
+}

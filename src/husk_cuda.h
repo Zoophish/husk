@@ -1,6 +1,7 @@
 #pragma once
 /* The CUDA backend as extensions (src/ext) see it; BackendDevice::native()
-   on a device whose info().api is Api::CUDA. Types match cuda.h. */
+   on a device whose info().api is Api::CUDA. Types match cuda.h. Also its
+   compiler, for the kernel tool. */
 
 #include "husk/husk.hpp"
 
@@ -11,6 +12,12 @@ typedef struct CUstream_st* CUstream;
 typedef unsigned long long CUdeviceptr;
 
 namespace husk { namespace cuda {
+
+/* A translation to PTX for HUSK_CUDA_ARCH, or compute_75 without it, with
+   options beyond the backend's own. Needs NVRTC but no device. Empty on
+   failure. Defined with HUSK_CUDA_NVRTC. */
+std::string compile_translation(const char* name, const char* source,
+                                const char* const* options, int option_count);
 
 /* One dispatch of an entry the launcher claims; arguments packed as
    the kernel tool lays out the entry's parameter struct. */
@@ -70,6 +77,10 @@ public:
 	                            const char* const* options, int option_count,
 	                            const char* const* headers, const char* const* header_names,
 	                            int header_count) = 0;
+
+	/* <program>.<extension> from the program directory, built from the
+	   program's translation; empty if there is none. */
+	virtual std::string prebuilt(const char* program, const char* extension) = 0;
 
 	virtual void set_launcher(Launcher* launcher) = 0;
 };

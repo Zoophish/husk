@@ -7,6 +7,7 @@
                --program <name> [--profile] [--fast-math]
                (--name <symbol> | --text) [--table <file>] -o <output>
    kernel_tool <input> [-I <dir>]... --check
+   kernel_tool <translation> --lang cuda --compile -o <output> [-- <option>...]
 
    Kernels are written in a subset of C++17 with address space
    qualifiers: __global, __constant, __local and __private.
@@ -16,6 +17,10 @@
    --table receives the C++ part of an ispc translation: the table of
    kernels that the application links.
 
+   --compile turns a translation into the target's binary, for targets
+   whose compiler is a library: PTX for cuda. The compiler receives the
+   options behind --.
+
    Native roots hold the target language's replacements for portable
    includes, mirroring the include tree: "rt/query.h" resolves to
    <root>/rt/query.h when that exists. A replacement stands in for
@@ -23,6 +28,9 @@
 
 #include "frontend/emit.h"
 #include "frontend/parse.h"
+#ifdef HUSK_HAVE_CUDA
+#include "../src/husk_cuda.h"
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -35,19 +43,27 @@
 
 using namespace husk::frontend;
 
-/* Compatibility headers ship beside the tool sources and are read at
-   build time, so edits take effect without rebuilding the tool. */
-static bool append_compat(const std::string& path, std::string& out)
+static bool read_text(const std::string& path, std::string& out)
 {
 	std::ifstream file(path);
 	std::ostringstream text;
 	text << file.rdbuf();
-	if (!file || text.str().empty()) {
-		fprintf(stderr, "kernel_tool: cannot read %s\n", path.c_str());
+	out = text.str();
+	if (file && !out.empty())
+		return true;
+	fprintf(stderr, "kernel_tool: cannot read %s\n", path.c_str());
+	return false;
+}
+
+/* Compatibility headers ship beside the tool sources and are read at
+   build time, so edits take effect without rebuilding the tool. */
+static bool append_compat(const std::string& path, std::string& out)
+{
+	std::string text;
+	if (!read_text(path, text))
 		return false;
-	}
 	out += "#line 1 \"husk: " + std::filesystem::path(path).filename().string() + "\"\n";
-	out += text.str();
+	out += text;
 	if (out.back() != '\n')
 		out.push_back('\n');
 	return true;
@@ -64,12 +80,38 @@ static void emit_byte_array(FILE* file, const std::string& symbol, const std::st
 	fprintf(file, "0x00\n};\n");
 }
 
+static int compile(const std::string& input, const std::string& lang, const std::string& output,
+                   const std::vector<const char*>& options)
+{
+#ifdef HUSK_HAVE_CUDA
+	if (lang == "cuda") {
+		std::string source;
+		if (!read_text(input, source))
+			return 1;
+		const std::string ptx = husk::cuda::compile_translation(
+			std::filesystem::path(input).stem().string().c_str(), source.c_str(),
+			options.data(), (int)options.size());
+		if (ptx.empty())
+			return 1;
+		std::ofstream file(output, std::ios::binary);
+		if (file.write(ptx.data(), (std::streamsize)ptx.size()).flush())
+			return 0;
+		fprintf(stderr, "kernel_tool: cannot write %s\n", output.c_str());
+		return 1;
+	}
+#endif
+	(void)input; (void)output; (void)options;
+	fprintf(stderr, "kernel_tool: no compiler for '%s' in this build\n", lang.c_str());
+	return 1;
+}
+
 static int usage()
 {
 	fprintf(stderr, "usage: kernel_tool <input> [-I <dir>]... [--native <dir>]... "
 		"[--compat <file>]... --lang <opencl|msl|cuda|native|ispc> --program <name> [--profile] "
 		"[--fast-math] (--name <symbol> | --text) [--table <file>] -o <output>\n"
-		"       kernel_tool <input> [-I <dir>]... --check\n");
+		"       kernel_tool <input> [-I <dir>]... --check\n"
+		"       kernel_tool <translation> --lang cuda --compile -o <output> [-- <option>...]\n");
 	return 2;
 }
 
@@ -79,8 +121,10 @@ int main(int argc, char** argv)
 	EmitOptions emit;
 	std::string output, lang, symbol, table;
 	std::vector<std::string> compat_files;
+	std::vector<const char*> compiler_options;
 	bool text = false;
 	bool check_only = false;
+	bool compile_only = false;
 
 	for (int i = 1; i < argc; ++i) {
 		const char* arg = argv[i];
@@ -108,6 +152,12 @@ int main(int argc, char** argv)
 			emit.fast_math = true;
 		else if (strcmp(arg, "--check") == 0)
 			check_only = true;
+		else if (strcmp(arg, "--compile") == 0)
+			compile_only = true;
+		else if (strcmp(arg, "--") == 0) {
+			compiler_options.assign(argv + i + 1, argv + argc);
+			break;
+		}
 		else if (arg[0] != '-' && source.input.empty())
 			source.input = arg;
 		else {
@@ -115,6 +165,9 @@ int main(int argc, char** argv)
 			return 2;
 		}
 	}
+	if (compile_only)
+		return source.input.empty() || output.empty() ? usage()
+			: compile(source.input, lang, output, compiler_options);
 	const Target* target = find_target(lang);
 	if (source.input.empty() ||
 	    (!check_only && (!target || output.empty() || emit.program.empty() ||

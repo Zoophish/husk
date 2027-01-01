@@ -73,11 +73,8 @@ foreach(lang native msl cuda opencl)
 endforeach()
 # the OptiX code, if HUSK_OPTIX_INCLUDE_DIR is set
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND EXISTS "${HUSK_OPTIX_INCLUDE_DIR}/optix_device.h")
-    foreach(entry trace)
-        husk_add_translation_test(rays_optix_${entry} ${CMAKE_CURRENT_SOURCE_DIR}/kernels/rays.husk cuda cu ${rays_cuda}
-            COMPILE ${cuda_check} -I${HUSK_OPTIX_INCLUDE_DIR}
-                -DHUSK_OPTIX -DHUSK_OPTIX_ENTRY_${entry})
-    endforeach()
+    husk_add_translation_test(rays_optix ${CMAKE_CURRENT_SOURCE_DIR}/kernels/rays.husk cuda cu ${rays_cuda}
+        COMPILE ${cuda_check} -I${HUSK_OPTIX_INCLUDE_DIR} -DHUSK_OPTIX)
 endif()
 
 # programs shared by the tests below

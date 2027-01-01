@@ -474,6 +474,17 @@ static bool nvrtc_ready() { return false; }
 
 } /* anonymous namespace */
 
+#ifdef HUSK_CUDA_NVRTC
+std::string cuda::compile_translation(const char* name, const char* source,
+                                      const char* const* options, int option_count)
+{
+	if (nvrtc_ready())
+		return nvrtc_compile(name, source, 7, 5, options, option_count);
+	HUSK_ERROR("cannot compile '%s': NVRTC not found; set HUSK_CUDA_NVRTC_LIB", name);
+	return "";
+}
+#endif
+
 /* ---- Enumeration ---- */
 
 void cuda_enumerate(std::vector<DeviceInfo>& infos)
@@ -1346,6 +1357,18 @@ public:
 #endif
 		HUSK_ERROR("cuda::Context::compile '%s': no NVRTC", name);
 		return "";
+	}
+
+	std::string prebuilt(const char* program, const char* extension) override
+	{
+		if (m_program_dir.empty())
+			return "";
+		const std::string stem = m_program_dir + "/" + program;
+		const std::string binary = stem + "." + extension;
+		/* the program may have been compiled from another source since */
+		if (!file_is_current(binary, stem + ".cu") || read_file_string(stem + ".cu") != m_sources[program])
+			return "";
+		return read_file_string(binary);
 	}
 
 	void set_launcher(cuda::Launcher* launcher) override
